@@ -1,0 +1,96 @@
+# Post-training evaluation suite for ~10B reasoning models (posttrain_eval).
+#
+# role:
+#   dev       - the team may look at these scores and iterate against them.
+#   heldout   - names are known (so training data can be decontaminated against
+#               them) but scores are only opened when a model is frozen.
+#   sanity    - harness checks: a reference model must land near its reported
+#               score. Not a quality signal (saturated at this model size).
+#
+# samples: completions per problem; the score is avg@samples (mean correctness
+# per problem, then mean over problems), never best-of.
+#
+# LiveCodeBench is not here yet: it stays on the existing Evalchemy route
+# (task group `reasoning`, v0.02 extraction) until its grader is ported.
+# IFEval stays on the lm-eval route as a sanity check for the same reason.
+
+version: 1
+
+defaults:
+  max_new_tokens: 65536
+  budgets: [8192, 16384, 32768, 65536]
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 0
+  infra_loss_limit: 0.10
+
+benchmarks:
+  aime_2025:
+    role: dev
+    source: matharena
+    dataset: MathArena/aime_2025
+    grader: math
+    extract: last
+    samples: 16
+  aime_2026:
+    role: dev
+    source: matharena
+    dataset: MathArena/aime_2026
+    grader: math
+    extract: last
+    samples: 16
+  hmmt_feb_2025:
+    role: dev
+    source: matharena
+    dataset: MathArena/hmmt_feb_2025
+    grader: math
+    extract: last
+    samples: 16
+  polymath:
+    role: dev
+    source: polymath
+    dataset: Qwen/PolyMath
+    languages: [de, en, es, fr, it, pt]
+    tiers: [medium, high]
+    grader: math
+    extract: first        # official PolyMath extraction: first \boxed{}
+    samples: 4
+  mmlu_prox_lite:
+    role: dev
+    source: mmlu_prox
+    dataset: li-lab/MMLU-ProX-Lite
+    split: test
+    languages: [cs, de, en, es, fr, hu, it, pt, sr, uk]
+    grader: multiple_choice
+    samples: 1
+  ifbench:
+    role: dev
+    source: ifbench
+    dataset: allenai/IFBench_test
+    grader: ifbench
+    samples: 4
+
+  hmmt_feb_2026:
+    role: heldout
+    source: matharena
+    dataset: MathArena/hmmt_feb_2026
+    grader: math
+    extract: last
+    samples: 16
+  polymath_top:
+    role: heldout
+    source: polymath
+    dataset: Qwen/PolyMath
+    languages: [de, en, es, fr, it, pt]
+    tiers: [top]
+    grader: math
+    extract: first
+    samples: 4
+
+  math500:
+    role: sanity
+    source: math500
+    dataset: HuggingFaceH4/MATH-500
+    grader: math
+    extract: last
+    samples: 1

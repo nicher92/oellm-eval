@@ -1,0 +1,153 @@
+# Post-training evaluation (`oellm.posttrain_eval`)
+
+Sampled evaluation of post-trained reasoning models: every model is prompted with its
+own chat template, each problem gets several samples (avg@k, never best-of), and a
+single generous-budget run also yields accuracy at smaller token budgets, output
+lengths and truncation rates. The suite is in
+[`posttrain-suite.yaml`](../oellm/resources/posttrain-suite.yaml).
+
+## The suite
+
+| Benchmark | Role | Problems | Samples | Grader |
+|---|---|---|---|---|
+| AIME 2025, AIME 2026 | dev | 30 each | 16 | `\boxed{}` + PolyMath `math_equal` |
+| HMMT Feb 2025 | dev | 30 | 16 | same |
+| PolyMath medium + high (de en es fr it pt) | dev | 125 per tier per language | 4 | official PolyMath extraction and judge |
+| MMLU-ProX-Lite test (cs de en es fr hu it pt sr uk) | dev | 588 per language | 1 | option letter |
+| IFBench | dev | 300 | 4 | IFBench strict, prompt level |
+| HMMT Feb 2026 | heldout | 30 | 16 | as AIME |
+| PolyMath top tier | heldout | 125 per language | 4 | as PolyMath |
+| MATH-500 | sanity | 500 | 1 | as AIME |
+
+Defaults: temperature 0.6, top_p 0.95, 65,536 output tokens, budgets 8k/16k/32k/64k.
+A case can override the sampling settings and the output budget per model.
+
+**Roles.** `dev` scores are what the team iterates against. `heldout` names are
+public so training data can be decontaminated against them, but they are only
+generated and reported when a case sets `include_heldout: true` and `report` gets
+`--include-heldout`, which should happen once, for a frozen model. `sanity` checks the
+harness: a reference model must land near its published score.
+
+**Not here yet.** LiveCodeBench and IFEval stay on the existing routes (task group
+`reasoning`, `--eval_version v0.02`). A multilingual instruction-following benchmark
+is still open. PolyMath has no Nordic languages; MMLU-ProX covers more EU languages.
+
+## Outcomes
+
+Each expected completion gets one outcome:
+
+| Outcome | Meaning | Scored |
+|---|---|---|
+| `correct`, `wrong` | the model stopped on its own and the final answer was graded | yes |
+| `truncated` | the model used the whole output budget | yes, as wrong |
+| `infra_missing`, `infra_abort`, `infra_grader` | crash, aborted request, grader error | no |
+
+A benchmark is reportable only if at most 10% of its completions are infrastructure
+losses. An exact zero is flagged for review of at least ten traces before it is
+reported. Only the text after the last `</think>` (`think_end` in the case) is graded.
+
+**Accuracy at budget B** counts a completion as correct only if it is correct and used
+at most B tokens. That equals a real run capped at B with the same seeds, because
+nothing happens at the cap: no budget forcing, and the budget is not in the prompt.
+
+## Running it
+
+### 1. Prepare (login node, network)
+
+```bash
+python -m oellm.posttrain_eval prepare --out /path/runs/2026-12
+```
+
+Writes `problems/<benchmark>.jsonl` and `problems/manifest.json`, which pins each
+dataset's Hub revision and records the SHA-256 of each file. Later stages refuse
+changed files. The IFBench grader needs a checkout of https://github.com/allenai/IFBench
+and its requirements in the grading environment. Check it once:
+
+```bash
+python scripts/check_ifbench_parity.py /path/to/IFBench   # must report 0 mismatches
+```
+
+The check compares against IFBench's own scorer run on the spot. IFBench's shipped
+`eval_results_strict.jsonl` predates later checker fixes and differs from its current code
+on a few prompts; the script reports that separately.
+
+IFBench needs NLTK data (`punkt`, `punkt_tab`, `stopwords`, `averaged_perceptron_tagger_eng`)
+in `<IFBench>/ifbench/.nltk_data`. It tries to download them on import, which fails on
+offline compute nodes, so fetch them once on a node with network:
+
+```bash
+NLTK_ALLOW_PROXIED_URLOPEN=1 python -c "import nltk; [nltk.download(r, download_dir='/path/to/IFBench/ifbench/.nltk_data') for r in ('punkt', 'punkt_tab', 'stopwords', 'averaged_perceptron_tagger_eng')]"
+```
+
+(`NLTK_ALLOW_PROXIED_URLOPEN=1` is only needed behind an HTTP proxy.) Recent NLTK versions refuse to
+write or read a data folder that other accounts can write to, so run `chmod -R go-w /path/to/IFBench`
+first (a fresh clone is often `rwxrwxr-x`). NLTK also searches `~/nltk_data`; on a machine with
+network, a parity check can pass using data from there, so test with it moved aside before relying
+on the IFBench folder on offline nodes.
+
+### 2. A case per model
+
+```json
+{
+  "schema": 1,
+  "model": "/path/models/Qwen3.5-9B",
+  "model_name": "qwen3.5-9b",
+  "problems": "/path/runs/2026-12/problems",
+  "output": "/path/runs/2026-12/qwen3.5-9b",
+  "context_length": 73728,
+  "chat_template_kwargs": {"enable_thinking": true},
+  "think_end": "</think>",
+  "dp": 4, "tp": 1, "seed": 0,
+  "ifbench_path": "/path/to/IFBench"
+}
+```
+
+Optional keys: `benchmarks` (a subset), `limit` (first N problems per benchmark, language and PolyMath tier,
+for smoke runs), `sampling` (overrides of temperature/top_p/top_k), `max_new_tokens`,
+`include_heldout`, `max_num_seqs`, `gpu_memory_utilization`, `save_token_ids`.
+
+`context_length` must hold the longest prompt plus `max_new_tokens`; generation stops
+before starting if it does not. Models with a shorter native context (for example
+Qwen3-8B-based models at 32k) need validated RoPE scaling or a smaller
+`max_new_tokens`. A smaller budget must then be used for every model in a comparison.
+
+### 3. Generate (GPU allocation, complete vLLM image)
+
+```bash
+python -m oellm.posttrain_eval generate --case qwen3.5-9b.json
+```
+
+Runs `dp` vLLM replicas of `tp` GPUs each, one process per replica, splitting the
+requests round-robin; it needs only vLLM. If a replica fails, completions from finished
+replicas are kept, the receipt says `partial`, and the missing completions become
+infrastructure losses. With `dp: 1` the single replica runs in-process.
+
+Each request's samples are saved as soon as the request finishes. If the job is killed
+(time limit, preemption), run the same command again: an output folder without
+`generation-complete.json` is resumed, keeping finished requests and generating only the
+rest. Resuming refuses if the case, problems or tokenizer changed the requests.
+
+### 4. Grade, report, compare (CPU)
+
+```bash
+CUDA_VISIBLE_DEVICES= python -m oellm.posttrain_eval grade --case qwen3.5-9b.json
+python -m oellm.posttrain_eval report --case qwen3.5-9b.json
+python -m oellm.posttrain_eval compare runs/ours/report.json runs/qwen3.5-9b/report.json [--budget 32768]
+```
+
+`compare` pairs problems: it averages per-problem differences between two models and
+calls a benchmark for one model only when the mean difference exceeds 1.96 paired
+standard errors. Problems both models solve or both miss add no noise, so this is
+much tighter than combining two independent standard errors; both are printed.
+
+## Test plan
+
+1. **Smoke:** one reference model, `"limit": 10`. Check the rendered prompts in
+   `requests.jsonl` (decode a few `prompt_token_ids`), the `finish_reason` mix, and
+   that `think_end_seen` is true for most graded rows in `grades.jsonl`.
+2. **Parity:** full `math500` plus AIME 2025 on Qwen3.5-9B against its published
+   numbers, together with IFEval on the existing route. A large gap is a template,
+   parser or budget problem, not a finding.
+3. **Full suite:** every reference model and our checkpoints, then `compare`.
+
+CPU tests: `python -m pytest tests/test_posttrain_eval.py`.
