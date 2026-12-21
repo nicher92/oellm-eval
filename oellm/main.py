@@ -14,8 +14,8 @@ from string import Template
 import pandas as pd
 from jsonargparse import auto_cli
 
+from oellm import decontaminated, sample_exclusion
 from oellm.eval_protocol import VERSIONS, freeze, resolve_job, result_identity
-
 from oellm.task_groups import (
     _build_task_suite_map,
     _collect_dataset_specs,
@@ -34,6 +34,8 @@ from oellm.utils import (
     _process_model_paths,
     _setup_logging,
     capture_third_party_output_from_kwarg,
+    split_model_tokens,
+    version_info,
 )
 
 
@@ -51,6 +53,49 @@ def _resolve_hf_hub_offline(local: bool) -> int:
         except ValueError:
             logging.warning("Invalid HF_HUB_OFFLINE=%r; using default", raw)
     return 0 if local else 1
+
+
+def _download_judgearena_tasks(
+    tasks: list[str], *, venv_path: str | None, data_dir: Path
+) -> None:
+    """Download JudgeArena-owned inputs through the selected runtime."""
+    if not tasks:
+        return
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["JUDGEARENA_DATA"] = str(data_dir)
+    if hf_home := env.get("HF_HOME"):
+        env["HF_DATASETS_CACHE"] = str(Path(hf_home) / "datasets")
+    command = ["judgearena", "tasks", "download", *sorted(set(tasks))]
+
+    if venv_path:
+        executable = Path(venv_path) / "bin" / "judgearena"
+        if not executable.exists():
+            raise RuntimeError(
+                f"JudgeArena is not installed in the selected environment: {executable}"
+            )
+        command[0] = str(executable)
+    else:
+        eval_base = Path(os.environ["EVAL_BASE_DIR"])
+        hf_home = Path(os.environ["HF_HOME"])
+        image = eval_base / os.environ["EVAL_CONTAINER_IMAGE"]
+        binds = [eval_base, hf_home, data_dir]
+        command = [
+            "singularity",
+            "exec",
+            *shlex.split(os.environ.get("SINGULARITY_ARGS", "")),
+            "--bind",
+            ",".join(f"{path}:{path}" for path in binds),
+            str(image),
+            "env",
+            f"JUDGEARENA_DATA={data_dir}",
+            f"HF_HOME={hf_home}",
+            f"HF_DATASETS_CACHE={hf_home / 'datasets'}",
+            *command,
+        ]
+
+    subprocess.run(command, check=True, env=env)
 
 
 def _resolve_slurm_mem() -> str:
@@ -103,6 +148,27 @@ class EvaluationJob:
     task_path: str
     n_shot: int
     eval_suite: str
+    # The list of marked documents left out of the run (oellm/decontaminated.py).
+    decontaminated: str = ""
+
+
+def _holds_decontaminated_tasks(include_path: Path) -> bool:
+    """Whether *include_path* holds oellm's MMMLU tasks
+    (custom_lm_eval_tasks/mmmlu_decontaminated), whose few-shot examples skip
+    the documents a decontaminated run leaves out; lm-eval's own do not."""
+    bundled = Path(
+        str(files("oellm.resources") / "custom_lm_eval_tasks" / "mmmlu_decontaminated")
+    )
+    expected = {p.name: p.read_bytes() for p in bundled.iterdir() if p.is_file()}
+    marker = min(name for name in expected if name.endswith(".yaml"))
+    return any(
+        all(
+            (found.parent / name).is_file()
+            and (found.parent / name).read_bytes() == content
+            for name, content in expected.items()
+        )
+        for found in include_path.rglob(marker)
+    )
 
 
 @capture_third_party_output_from_kwarg("verbose")
@@ -113,8 +179,11 @@ def schedule_evals(
     n_shot: int | list[int] | None = None,
     eval_csv_path: str | None = None,
     *,
+    judgearena_kwargs: dict[str, object] | None = None,
     max_array_len: int = 128,
+    tasks_per_job: int = 8,
     limit: int | None = None,
+    log_samples: bool = False,
     verbose: bool = False,
     download_only: bool = False,
     dry_run: bool = False,
@@ -122,6 +191,7 @@ def schedule_evals(
     trust_remote_code: bool = True,
     venv_path: str | None = None,
     lm_eval_include_path: str | None = None,
+    lighteval_custom_tasks: str | None = None,
     local: bool = False,
     slurm_template_var: str | None = None,
     nodelist: str | None = None,
@@ -129,28 +199,27 @@ def schedule_evals(
     ifeval_stopping_policy: str = "eos",
     eval_version: str = "v0.01",
     calibrated_output_tokens: int | None = None,
-    confirm_run_unsafe_code: bool = False,
     model_args: str = "",
     data_parallel_size: int = 1,
     data_parallel_backend: str = "mp",
     tensor_parallel_size: int = 1,
-    log_samples: bool = False,
 ) -> None:
     """
     Schedule evaluation jobs for a given set of models, tasks, and number of shots.
 
     Args:
         models: A string of comma-separated model paths or Hugging Face model identifiers.
-            Warning: does not allow passing model args such as `EleutherAI/pythia-160m,revision=step100000`
-            since we split on commas. If you need to pass model args, use the `eval_csv_path` option.
+            Model args such as `EleutherAI/pythia-160m,revision=step100000` stay attached to the
+            model before them, so `a/b,revision=x,c/d` is two models.
             For local paths:
             - If a directory contains `.safetensors` files directly, it will be treated as a single model
             - If a directory contains subdirectories with models (e.g., converted_checkpoints/),
               all models in subdirectories will be automatically discovered
             - For each model directory, if it has an `hf/iter_XXXXX` structure, all checkpoints will be expanded
             - This allows passing a single directory containing multiple models to evaluate them all
-        tasks: A string of comma-separated task names (lm_eval) or paths.
-            Requires `n_shot` to be provided. Tasks here are assumed to be lm_eval unless otherwise handled via CSV.
+        tasks: A string of comma-separated task names or paths. The suite is
+            taken from `task-groups.yaml`; unregistered tasks default to lm_eval.
+            Requires `n_shot` to be provided.
         task_groups: A string of comma-separated task group names defined in `task-groups.yaml`.
             Each group expands into concrete (task, n_shots, suite) entries; `n_shot` is ignored for groups.
             A group (or super_group) may be scoped to one or more languages with a bracket, e.g.
@@ -161,10 +230,28 @@ def schedule_evals(
         n_shot: An integer or list of integers specifying the number of shots applied to `tasks`.
         eval_csv_path: A path to a CSV file containing evaluation data.
             Warning: exclusive argument. Cannot specify `models`, `tasks`, `task_groups`, or `n_shot` when `eval_csv_path` is provided.
+        judgearena_kwargs: Extra JudgeArena CLI arguments as a JSON object.
+            Use names such as `judge.model`. oellm-eval controls the task,
+            candidate model, result folder, and optional sample limit.
         max_array_len: The maximum number of jobs to schedule to run concurrently.
             Warning: this is not the number of jobs in the array job. This is determined by the environment variable `QUEUE_LIMIT`.
+        tasks_per_job: The maximum number of lm-eval-harness tasks evaluated by a single
+            `lm_eval` invocation. Tasks that share a model and shot count are evaluated
+            together so the model is loaded once instead of once per task. `lm_eval`
+            fails the whole invocation if one task raises, so this caps how many tasks
+            a single failure takes down; 1 restores one invocation per task.
         limit: If set, limit the number of samples per task (useful for quick testing).
-            Passes --limit to lm_eval and --max_samples to lighteval.
+            Passes --limit to lm_eval, --max_samples to lighteval, and
+            --generation.n_instructions to JudgeArena. evalchemy's own benchmarks
+            ignore the value: they get --debug, which runs a fixed subset (the first
+            2 questions, 10 for LiveCodeBench).
+            --generation.n_instructions to JudgeArena.
+        log_samples: If True, save every sample (prompt, model output, and
+            per-sample metrics) instead of only the aggregated scores. Passes
+            --log_samples to lm-eval-harness and --save-details to lighteval,
+            but nothing to evalchemy, whose benchmarks crash on it. Off by
+            default. lm-eval-harness always gets --write_out, which logs each
+            task's first sample either way.
         download_only: If True, only download the datasets and models and exit.
         dry_run: If True, generate the SLURM script but don't submit it to the scheduler.
         skip_checks: If True, skip container image, model validation, and dataset pre-download checks for faster execution.
@@ -175,6 +262,9 @@ def schedule_evals(
             Passed as --include_path to lm_eval. Defaults to the bundled custom_lm_eval_tasks
             directory shipped with the package, which overrides broken upstream tasks
             (e.g. mgsm_native_cot_fr/de/es). Override to point at additional task YAMLs.
+        lighteval_custom_tasks: Path to a Python file of custom lighteval task definitions.
+            Passed as --custom-tasks to lighteval. Defaults to the bundled
+            custom_lighteval_tasks/reasoning/reasoning.py (multilingual GPQA Diamond).
         local: If True, run evaluations directly on the local machine using bash instead of
             submitting to SLURM. Requires --venv_path. Skips cluster environment detection and
             runs all evaluations sequentially in a single process.
@@ -184,7 +274,6 @@ def schedule_evals(
         nodelist: Optional SLURM nodelist to constrain the job to specific node(s),
             e.g. "tdll-3gpu4". Passed through as #SBATCH --nodelist. If unset, no
             node constraint is added.
-        confirm_run_unsafe_code: Explicitly enable harness code-execution benchmarks such as MBPP.
         ifeval_stopping_policy: IFEval only: eos (ordinary stopping) or continue (greedy full 1280-token response; requires complete image).
         eval_version: v0.01 preserves historical procedures; v0.02 selects calibrated tasks in frozen per-submission snapshots.
         calibrated_output_tokens: Explicit common HumanEval/MATH500 output override; recorded as a protocol variant.
@@ -195,7 +284,6 @@ def schedule_evals(
         data_parallel_size: Number of vLLM model replicas on one node. Requires model_backend=vllm.
         data_parallel_backend: vLLM DP launcher: mp (default, no Ray runtime) or ray.
         tensor_parallel_size: GPUs per vLLM replica. Requires model_backend=vllm.
-        log_samples: Save per-example lm-eval results. Evalchemy chat results already include examples.
     """
     _setup_logging(verbose)
 
@@ -244,6 +332,16 @@ def schedule_evals(
         os.environ.setdefault("HF_HOME", str(Path.home() / ".cache" / "huggingface"))
     else:
         _load_cluster_env()
+        # The generated script bakes HF_HOME in and binds it into the container.
+        # Unset, it becomes an empty bind path and every array element dies
+        # inside singularity, so fail here with something actionable instead.
+        if not os.environ.get("HF_HOME"):
+            raise ValueError(
+                "HF_HOME is not set. Models and datasets are cached there and "
+                "compute nodes have no internet access, so it must point at a "
+                "directory on a shared filesystem, e.g.\n\n"
+                '    export HF_HOME="/path/to/your/hf_home"'
+            )
 
     use_venv = venv_path is not None
 
@@ -257,7 +355,7 @@ def schedule_evals(
         logging.info("Skipping runtime environment check (--skip-checks enabled)")
 
     if isinstance(models, str) and models is not None:
-        models = [m.strip() for m in models.split(",") if m.strip()]  # type: ignore
+        models = split_model_tokens(models)  # type: ignore
 
     if isinstance(tasks, str) and tasks is not None:
         tasks = [t.strip() for t in tasks.split(",") if t.strip()]  # type: ignore
@@ -282,6 +380,9 @@ def schedule_evals(
             df["eval_suite"] = "lm_eval"
         else:
             df["eval_suite"] = df["eval_suite"].fillna("lm_eval")
+        if "decontaminated" not in df.columns:
+            df["decontaminated"] = ""
+        df["decontaminated"] = df["decontaminated"].fillna("")
 
         # Always expand local model paths, even with skip_checks
         df["model_path"].unique()
@@ -292,6 +393,7 @@ def schedule_evals(
                     task_path=row["task_path"],
                     n_shot=row["n_shot"],
                     eval_suite=row["eval_suite"],
+                    decontaminated=row["decontaminated"],
                 )
                 for _, row in df.iterrows()
             ]
@@ -323,6 +425,7 @@ def schedule_evals(
                         task_path=result.task,
                         n_shot=result.n_shot,
                         eval_suite=result.suite,
+                        decontaminated=result.decontaminated or "",
                     )
                     for model in models
                     for result in expanded
@@ -342,6 +445,7 @@ def schedule_evals(
                         task_path=job.task_path,
                         n_shot=job.n_shot,
                         eval_suite=job.eval_suite,
+                        decontaminated=job.decontaminated,
                     )
                 )
 
@@ -367,6 +471,92 @@ def schedule_evals(
     original_jobs = df.to_dict("records")
     df = pd.DataFrame([resolve_job(job, eval_version) for job in original_jobs])
     df["eval_suite"] = df["eval_suite"].str.lower()
+    if limit and df["eval_suite"].eq("evalchemy").any():
+        logging.warning(
+            "evalchemy benchmarks ignore --limit %s and run their debug subset instead "
+            "(the first 2 questions, 10 for LiveCodeBench).",
+            limit,
+        )
+    judgearena_rows = df["eval_suite"].eq("judgearena")
+    decontaminated_rows = df["decontaminated"].ne("")
+    if decontaminated_rows.any():
+        if limit:
+            raise ValueError(
+                "Decontaminated task groups run lm-eval with --samples, which "
+                "cannot be combined with --limit."
+            )
+        if not log_samples:
+            logging.info(
+                "Saving samples (--log_samples): collect checks that a decontaminated "
+                "run's samples are the documents its list keeps."
+            )
+            log_samples = True
+        not_lm_eval = df.loc[
+            decontaminated_rows
+            & ~df["eval_suite"].isin(["lm_eval", "lm-eval", "lm-eval-harness"]),
+            "task_path",
+        ]
+        if not not_lm_eval.empty:
+            raise ValueError(
+                "Only lm-eval tasks can run decontaminated: "
+                + ", ".join(sorted(set(not_lm_eval)))
+            )
+        for name in df.loc[decontaminated_rows, "decontaminated"].unique():
+            decontaminated.load(name)  # an unknown list fails here
+        include_path = Path(
+            lm_eval_include_path
+            or os.environ.get("LM_EVAL_INCLUDE_PATH")
+            or str(files("oellm.resources") / "custom_lm_eval_tasks")
+        )
+        if not _holds_decontaminated_tasks(include_path):
+            raise ValueError(
+                f"The lm-eval include path {include_path} lacks oellm's MMMLU tasks "
+                "for decontaminated runs (oellm/resources/custom_lm_eval_tasks/"
+                "mmmlu_decontaminated); copy them into it, or schedule "
+                "decontaminated task groups with oellm's own (neither "
+                "--lm_eval_include_path nor LM_EVAL_INCLUDE_PATH)."
+            )
+    else:
+        # jobs.csv keeps its columns when no task runs decontaminated.
+        df = df.drop(columns="decontaminated")
+    df.loc[judgearena_rows, "n_shot"] = 0
+
+    judgearena_values = judgearena_kwargs or {}
+    owned_args = {
+        "config_path",
+        "generation.n_instructions",
+        "model.name",
+        "run.result_folder",
+        "task",
+        "task_file",
+    }
+    conflicts = owned_args.intersection(judgearena_values)
+    if conflicts:
+        raise ValueError(
+            "oellm-eval controls these JudgeArena arguments: "
+            + ", ".join(sorted(conflicts))
+        )
+
+    if not skip_checks and judgearena_rows.any():
+        local_models = set()
+        for key in ("judge.model", "model.baseline"):
+            model = judgearena_values.get(key)
+            if isinstance(model, str) and model.startswith("VLLM/"):
+                local_models.add(model.removeprefix("VLLM/"))
+        if local_models:
+            _process_model_paths(local_models)
+
+    judgearena_cli_args: list[str] = []
+    for key, value in judgearena_values.items():
+        serialized = value if isinstance(value, str) else json.dumps(value)
+        judgearena_cli_args.extend([f"--{key}", serialized])
+    judgearena_args = shlex.join(judgearena_cli_args).replace("$", "$$")
+
+    eval_base_dir = Path(os.environ.get("EVAL_BASE_DIR", os.environ["EVAL_OUTPUT_DIR"]))
+    judgearena_data_path = Path(
+        os.environ.get("JUDGEARENA_DATA", eval_base_dir / "judgearena-data")
+    )
+    judgearena_data = shlex.quote(str(judgearena_data_path)).replace("$", "$$")
 
     # Ensure that all datasets required by the tasks are cached locally to avoid
     # network access on compute nodes.
@@ -387,6 +577,12 @@ def schedule_evals(
         if dataset_specs:
             _pre_download_datasets_from_specs(
                 dataset_specs, trust_remote_code=trust_remote_code
+            )
+        if judgearena_rows.any():
+            _download_judgearena_tasks(
+                df.loc[judgearena_rows, "task_path"].unique().tolist(),
+                venv_path=venv_path,
+                data_dir=judgearena_data_path,
             )
     else:
         logging.info("Skipping dataset pre-download (--skip-checks enabled)")
@@ -416,14 +612,45 @@ def schedule_evals(
     slurm_logs_dir = evals_dir / "slurm_logs"
     slurm_logs_dir.mkdir(parents=True, exist_ok=True)
     csv_path = evals_dir / "jobs.csv"
+    tsv_path = evals_dir / "jobs.tsv"
 
-    # Shuffle the dataframe to distribute fast/slow evaluations evenly across array jobs
-    df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+    # Shuffle to distribute fast/slow evaluations evenly across array jobs, but
+    # shuffle *groups* of evaluations that share a model, shot count and suite
+    # rather than individual rows. The sbatch template collapses each such run
+    # of adjacent rows into a single lm_eval invocation, so keeping them
+    # adjacent is what lets the model be loaded once instead of once per task.
+    batch_key = ["model_path", "n_shot", "eval_suite"]
+    if "decontaminated" in df.columns:
+        # A decontaminated run gets its own lm-eval call, with --samples.
+        batch_key.append("decontaminated")
+    group_order = (
+        df[batch_key]
+        .drop_duplicates()
+        .sample(frac=1, random_state=42)
+        .reset_index(drop=True)
+        .reset_index()
+        .rename(columns={"index": "_group_rank"})
+    )
+    df = (
+        df.merge(group_order, on=batch_key, how="left")
+        .sort_values("_group_rank", kind="stable")
+        .drop(columns="_group_rank")
+        .reset_index(drop=True)
+    )
     logging.info(
         "Shuffled evaluation jobs for even load distribution across array workers"
     )
 
     df.to_csv(csv_path, index=False)
+    # Slurm's awk reader needs a delimiter that cannot occur in model options
+    # (e.g. "repo/model,revision=checkpoint"). Keep jobs.csv for reporting.
+    df.to_csv(tsv_path, index=False, sep="\t")
+    if "decontaminated" in df.columns:
+        for name in df["decontaminated"].unique():
+            if name:
+                (evals_dir / f"samples-{name}.json").write_text(
+                    json.dumps(decontaminated.samples(name))
+                )
 
     sbatch_template = (files("oellm.resources") / "template.sbatch").read_text()
 
@@ -524,8 +751,9 @@ def schedule_evals(
 
     sbatch_script = sbatch_template.format(
         launcher_resources=launcher_resources,
-        csv_path=csv_path,
+        csv_path=tsv_path,
         max_array_len=max_array_len,
+        tasks_per_job=max(1, tasks_per_job),
         array_limit=actual_array_size - 1,  # Array is 0-indexed
         num_jobs=actual_array_size,  # This is the number of array jobs, not total evals
         total_evals=len(df),  # Pass the total number of evaluations
@@ -534,12 +762,26 @@ def schedule_evals(
         time_limit=time_limit,  # Dynamic time limit
         slurm_mem=slurm_mem,
         limit=limit if limit else "",  # Sample limit for quick testing
+        samples_dir=str(evals_dir),
+        log_samples="true" if log_samples else "",
         venv_path=venv_path or "",
         lm_eval_include_path=str(
             Path(
                 lm_eval_include_path
                 or os.environ.get("LM_EVAL_INCLUDE_PATH")
                 or str(files("oellm.resources") / "custom_lm_eval_tasks")
+            ).resolve()
+        ),
+        lighteval_custom_tasks=str(
+            Path(
+                lighteval_custom_tasks
+                or os.environ.get("LIGHTEVAL_CUSTOM_TASKS")
+                or str(
+                    files("oellm.resources")
+                    / "custom_lighteval_tasks"
+                    / "reasoning"
+                    / "reasoning.py"
+                )
             ).resolve()
         ),
         hf_hub_offline=_resolve_hf_hub_offline(local),
@@ -550,9 +792,9 @@ def schedule_evals(
         protocol_root=shlex.quote(str(protocol_root.resolve())),
         calibrated_output_tokens=calibrated_output_tokens or "",
         ifeval_stopping_policy=ifeval_stopping_policy,
-        confirm_run_unsafe_code="--confirm_run_unsafe_code" if confirm_run_unsafe_code else "",
         backend_model_args=shlex.quote(backend_args),
-        log_samples="--log_samples" if log_samples else "",
+        judgearena_args=judgearena_args,
+        judgearena_data=judgearena_data,
     )
 
     if not os.environ.get("ACCOUNT"):
@@ -632,10 +874,61 @@ def schedule_evals(
     except subprocess.CalledProcessError as e:
         logging.error(f"Failed to submit job: {e}")
         logging.error(f"sbatch stderr: {e.stderr}")
-    except FileNotFoundError:
+        raise SystemExit(1) from e
+    except FileNotFoundError as e:
         logging.error(
             "sbatch command not found. Please make sure you are on a system with SLURM installed."
         )
+        raise SystemExit(1) from e
+
+
+def _pair_clean_with_full(df: pd.DataFrame, key_columns: list[str]) -> pd.DataFrame:
+    """Deduplicate the rows of ``collect --exclude_samples``.
+
+    The last full score is kept, as without the flag, and a clean score only if
+    it comes from the same run.
+    """
+    df = df.copy()
+    for column, default in (("subset", "full"), ("n_excluded", 0), ("_source", "")):
+        df[column] = df[column].fillna(default) if column in df else default
+    df["n_excluded"] = df["n_excluded"].astype(int)
+
+    full = df[df["subset"] == "full"].drop_duplicates(subset=key_columns, keep="last")
+    run_of = {
+        tuple(key): source
+        for *key, source in full[[*key_columns, "_source"]].itertuples(index=False)
+    }
+    clean = df[df["subset"] == "clean"]
+    same_run = pd.Series(
+        [
+            run_of.get(tuple(key)) == source
+            for *key, source in clean[[*key_columns, "_source"]].itertuples(index=False)
+        ],
+        index=clean.index,
+        dtype=bool,
+    )
+    dropped = clean[~same_run]
+    clean = clean[same_run].drop_duplicates(subset=key_columns, keep="last")
+    kept = set(clean[key_columns].itertuples(index=False, name=None))
+    missing = sorted(
+        {
+            f"{r.model_name} | {r.task} | n_shot={r.n_shot}"
+            for r in dropped.itertuples()
+            if tuple(getattr(r, c) for c in key_columns) not in kept
+        }
+    )
+    if missing:
+        logging.warning(
+            "No scores without blocklisted samples for "
+            + ", ".join(missing)
+            + ": the full score kept comes from another run of the same task, "
+            "which cannot be filtered."
+        )
+    # Runs that left out decontaminated samples, one score per list.
+    others = df[~df["subset"].isin(["full", "clean"])].drop_duplicates(
+        subset=[*key_columns, "subset"], keep="last"
+    )
+    return pd.concat([full, clean, others]).sort_index().drop(columns="_source")
 
 
 def collect_results(
@@ -644,6 +937,7 @@ def collect_results(
     *,
     check: bool = False,
     fetch_all_metrics: bool = False,
+    exclude_samples: str | None = None,
     verbose: bool = False,
 ) -> None:
     """
@@ -668,11 +962,31 @@ def collect_results(
             by the ``metric:`` key on its task group in ``task-groups.yaml`` (or
             on the individual task entry, which overrides the group). Tasks that
             declare no primary metric keep all of theirs.
+        exclude_samples: Directory of blocklisted dataset rows, one
+            ``<benchmark>.jsonl`` per benchmark (e.g. contaminated test rows).
+            Tasks holding such rows are also reported without them, recomputed
+            from the samples saved with ``--log_samples``, in rows with
+            ``subset`` ``clean`` and ``n_excluded`` set. See the README.
         verbose: Enable verbose logging
     """
     import json
 
     _setup_logging(verbose)
+
+    if exclude_samples:
+        match_fields = sample_exclusion.load_match_fields()
+        blocklist = sample_exclusion.load_blocklist(exclude_samples, match_fields)
+        exclusion_task_map = sample_exclusion.load_task_map()
+        exclusion_alignments = sample_exclusion.load_alignments()
+        exclusion_normalized = sample_exclusion.load_normalized()
+        exclusion_match_on = set(match_fields)
+        exclusion_targets = {t for tasks in exclusion_task_map.values() for t in tasks}
+        unmapped = sorted(b for b in blocklist if b not in exclusion_task_map)
+        if unmapped:
+            logging.info(
+                "Blocklisted benchmarks with no oellm-eval task, ignored: "
+                + ", ".join(unmapped)
+            )
 
     # ------------------------------------------------------------------
     # Primary metric per task, taken from the task definitions themselves
@@ -721,7 +1035,8 @@ def collect_results(
         seen: set[str] = set()
         metrics: list[tuple[str, float]] = []
         for raw_key, value in result_dict.items():
-            if not isinstance(value, (int, float)):
+            # sample_len is lm-eval's document count, not a metric.
+            if not isinstance(value, (int, float)) or raw_key == "sample_len":
                 continue
             # Strip lm-eval harness ",{filter}" suffix
             metric_name = raw_key.split(",")[0] if "," in raw_key else raw_key
@@ -760,10 +1075,15 @@ def collect_results(
             frame = pd.read_csv(p)
             frame["eval_version"], frame["protocol_variant"] = result_identity(p)
             jobs_frames.append(frame)
-        # Concatenate and let later entries win for duplicate (model_path, task_path, n_shot).
+        # Concatenate and let later entries win for duplicate (model_path, task_path,
+        # n_shot, eval_version, protocol_variant, decontaminated).
         jobs_df = pd.concat(jobs_frames, ignore_index=True)
+        if "decontaminated" in jobs_df.columns:
+            jobs_df["decontaminated"] = jobs_df["decontaminated"].fillna("")
         dup_cols = [
-            c for c in ("model_path", "task_path", "n_shot", "eval_version", "protocol_variant") if c in jobs_df.columns
+            c
+            for c in ("model_path", "task_path", "n_shot", "eval_version", "protocol_variant", "decontaminated")
+            if c in jobs_df.columns
         ]
         if dup_cols:
             jobs_df = jobs_df.drop_duplicates(subset=dup_cols, keep="last")
@@ -779,7 +1099,7 @@ def collect_results(
     # ------------------------------------------------------------------
     # 2. Recursively find all JSON result files.
     # ------------------------------------------------------------------
-    json_files = sorted(results_path.rglob("*.json"))
+    json_files = sorted(p for p in results_path.rglob("*.json") if p.is_file())
 
     if not json_files:
         logging.warning(f"No JSON files found under {results_dir}")
@@ -790,7 +1110,10 @@ def collect_results(
 
     # Collect results
     rows = []
-    completed_jobs = set()  # Track (model, task, n_shot) tuples
+    # (model, task, n_shot, eval_version, protocol_variant, decontaminated list or "") of each result
+    completed_jobs = set()
+    # JudgeArena ELO tasks, which get no clean scores.
+    elo_tasks: set[str] = set()
 
     for json_file in json_files:
         if "protocol" in json_file.relative_to(results_path).parts or json_file.name.endswith(".protocol.json"):
@@ -798,6 +1121,81 @@ def collect_results(
         eval_version, protocol_variant = result_identity(json_file)
         with open(json_file) as f:
             data = json.load(f)
+
+        if not isinstance(data, dict):
+            logging.debug(f"Skipping non-results JSON file: {json_file}")
+            continue
+
+        if data.get("schema_version") == sample_exclusion.JUDGEARENA_SCHEMA:
+            run_config = data["run"]
+            report = data["results"]
+            task_name = run_config["task"]
+            model_name = run_config["model"]["name"].removeprefix("VLLM/")
+
+            metric_pairs = sample_exclusion.flatten_metrics(report.get("metrics", {}))
+            if metric_pairs and check:
+                completed_jobs.add((model_name, task_name, 0, eval_version, protocol_variant, ""))
+            file_rows = [
+                {
+                    "model_name": model_name,
+                    "task": task_name,
+                    "n_shot": 0,
+                    "metric_name": metric_name,
+                    "performance": float(performance),
+                    "eval_version": eval_version,
+                    "protocol_variant": protocol_variant,
+                    # Pairs each clean score with its run's full score.
+                    **({"_source": str(json_file)} if exclude_samples else {}),
+                }
+                for metric_name, performance in metric_pairs
+            ]
+            rows.extend(file_rows)
+            if exclude_samples and file_rows:
+                if sample_exclusion.is_judgearena_elo(data):
+                    elo_tasks.add(task_name)
+                try:
+                    clean = sample_exclusion.clean_judgearena_results(
+                        json_file,
+                        data,
+                        blocklist,
+                        exclusion_task_map,
+                        exclusion_match_on,
+                    )
+                except sample_exclusion.RunNotFilterable as e:
+                    logging.warning(f"No scores without blocklisted samples: {e}")
+                    clean = None
+                if clean:
+                    scores, n_excluded = clean
+                    left_out = sorted(m for m, v in scores.items() if v is None)
+                    if left_out:
+                        logging.warning(
+                            f"{model_name} | {task_name}: no score without "
+                            f"blocklisted samples for {', '.join(left_out)}, which "
+                            "JudgeArena fits or bootstraps over all battles"
+                        )
+                    logging.info(
+                        f"{model_name} | {task_name}: {n_excluded} blocklisted "
+                        "questions excluded"
+                    )
+                    rows.extend(
+                        {
+                            **r,
+                            "performance": float(scores[r["metric_name"]]),
+                            "subset": "clean",
+                            "n_excluded": n_excluded,
+                        }
+                        for r in file_rows
+                        if scores.get(r["metric_name"]) is not None
+                    )
+            continue
+
+        file_rows_start = len(rows)
+        try:
+            # The list of marked documents the run left out, if any.
+            decontaminated_by = decontaminated.run_of(json_file, data)
+        except ValueError as e:
+            logging.warning(f"Skipped {json_file}, a decontaminated run: {e}")
+            continue
 
         # Extract model name/path from a few common locations used in different
         # versions of the result JSON schema.
@@ -810,6 +1208,17 @@ def collect_results(
             or data.get("model")
             or "unknown"
         )
+        # lm-eval records only the bare `pretrained` value, so two revisions of one
+        # repo would collapse into one model_name; keep the revision it was run with.
+        # lighteval always records one (main by default), so its results are left alone.
+        model_args = data.get("config", {}).get("model_args")
+        if isinstance(model_args, dict):
+            revision = model_args.get("revision")
+        else:
+            found = re.search(r"(?:^|,)revision=([^,]+)", str(model_args or ""))
+            revision = found.group(1) if found else None
+        if revision and "revision=" not in str(model_name):
+            model_name = f"{model_name},revision={revision}"
 
         # Extract results for each task
         results = data.get("results", {})
@@ -839,12 +1248,15 @@ def collect_results(
             for _s in _subs:
                 group_subtask_names.add(_s)
 
-        # Prefer only the first aggregate metric from groups (simplified)
-        if groups_map:
-            group_name, group_results = next(iter(groups_map.items()))
+        # Record every top-level aggregate. A group listed as another group's
+        # subtask (e.g. `mmlu_humanities` under `mmlu`) is an intermediate
+        # aggregate and is left to its parent, so a grouped run reports the
+        # aggregate the job actually asked for.
+        for orig_group_name, group_results in groups_map.items():
+            if orig_group_name in group_subtask_names:
+                continue
             # Prefer original extraction from n_shot_data and subtasks, then
             # global_n_shot; only fall back to parsing the group name.
-            orig_group_name = group_name
             n_shot = n_shot_data.get(orig_group_name, "unknown")
             if n_shot == "unknown":
                 for subtask_name in group_subtasks_map.get(orig_group_name, []):
@@ -862,7 +1274,9 @@ def collect_results(
                 task_metric_pairs = _resolve_primary_metric(group_name, task_metric_pairs)
             if task_metric_pairs:
                 if check:
-                    completed_jobs.add((model_name, group_name, n_shot, eval_version, protocol_variant))
+                    completed_jobs.add(
+                        (model_name, group_name, n_shot, eval_version, protocol_variant, decontaminated_by or "")
+                    )
                 for metric_name, performance in task_metric_pairs:
                     rows.append(
                         {
@@ -875,8 +1289,6 @@ def collect_results(
                             "protocol_variant": protocol_variant,
                         }
                     )
-                # Skip per-task iteration when groups are present
-                continue
 
         for task_name, task_results in results.items():
             # Skip entries already added from groups
@@ -953,7 +1365,9 @@ def collect_results(
             if task_metric_pairs:
                 # Track completed job for check mode (once per task, not per metric)
                 if check:
-                    completed_jobs.add((model_name, task_name_clean, n_shot, eval_version, protocol_variant))
+                    completed_jobs.add(
+                        (model_name, task_name_clean, n_shot, eval_version, protocol_variant, decontaminated_by or "")
+                    )
 
                 for metric_name, performance in task_metric_pairs:
                     rows.append(
@@ -974,16 +1388,125 @@ def collect_results(
                         f"No performance metric found for {model_name} | {task_name} | n_shot={n_shot} in {json_file.name}"
                     )
 
+        if decontaminated_by:
+            excluded_by_task = decontaminated.load(decontaminated_by)["tasks"]
+            for r in rows[file_rows_start:]:
+                r["subset"] = f"decontaminated:{decontaminated_by}"
+                r["n_excluded"] = sum(
+                    len(excluded_by_task[leaf]["excluded"])
+                    for leaf in sample_exclusion._leaves(r["task"], group_subtasks_map)
+                    if leaf in excluded_by_task
+                )
+
+        if exclude_samples and not decontaminated_by:
+            # Report each task that loses blocklisted samples again, without them.
+            file_rows = rows[file_rows_start:]
+            for r in file_rows:
+                # Pairs each clean score with its run's full score.
+                r["_source"] = str(json_file)
+            try:
+                clean = sample_exclusion.clean_results(
+                    json_file,
+                    data,
+                    blocklist,
+                    exclusion_task_map,
+                    exclusion_alignments,
+                    exclusion_normalized,
+                    exclusion_match_on,
+                )
+            except sample_exclusion.RunNotFilterable as e:
+                # E.g. an older run without --log_samples: no clean rows.
+                logging.warning(f"No scores without blocklisted samples: {e}")
+                clean = {}
+            for name, (clean_result, n_excluded) in clean.items():
+                full_rows = [r for r in file_rows if r["task"] == name]
+                if not full_rows:
+                    # MMLU subjects are reported through their group; only a
+                    # mapped task without a row is logged.
+                    if name in exclusion_targets:
+                        logging.info(
+                            f"{model_name} | {name}: {n_excluded} blocklisted "
+                            "documents, but the task is only reported as part of "
+                            "a larger group, so it gets no score without them"
+                        )
+                    continue
+                wanted = {r["metric_name"] for r in full_rows}
+                clean_metrics = {
+                    m: v for m, v in _extract_all_metrics(clean_result) if m in wanted
+                }
+                missing = wanted - clean_metrics.keys()
+                # Bootstrapped stderrs (perplexity, corpus BLEU) are left out.
+                bootstrapped = {
+                    m
+                    for m in missing
+                    if m.endswith("_stderr")
+                    and m.removesuffix("_stderr") in clean_metrics
+                }
+                # lighteval's chrF(++) and TER score the first sample alone (None).
+                first_sample_only = {
+                    m
+                    for m in missing
+                    if m.removesuffix("_stderr") in clean_result
+                    and clean_result[m.removesuffix("_stderr")] is None
+                }
+                unrecomputable = missing - bootstrapped - first_sample_only
+                if unrecomputable:
+                    raise sample_exclusion.SampleExclusionError(
+                        f"{name}: {sorted(unrecomputable)} cannot be "
+                        "recomputed without the blocklisted samples; only metrics "
+                        "aggregated from a number saved for every sample (a mean, "
+                        "perplexity, ifeval's instruction-level accuracy) can."
+                    )
+                if bootstrapped:
+                    logging.warning(
+                        f"{model_name} | {name}: no score without blocklisted samples "
+                        f"for {', '.join(sorted(bootstrapped))}, which the harness "
+                        "estimates by bootstrapping"
+                    )
+                if first_sample_only:
+                    logging.warning(
+                        f"{model_name} | {name}: no score without blocklisted samples "
+                        f"for {', '.join(sorted(first_sample_only))}, which lighteval "
+                        "computes from its first sample alone"
+                    )
+                logging.info(
+                    f"{model_name} | {name}: {n_excluded} blocklisted documents excluded"
+                )
+                rows.extend(
+                    {
+                        **r,
+                        "performance": clean_metrics[r["metric_name"]],
+                        "subset": "clean",
+                        "n_excluded": n_excluded,
+                    }
+                    for r in full_rows
+                    if r["metric_name"] in clean_metrics
+                )
+
+    if elo_tasks:
+        logging.info(
+            "No scores without blocklisted samples for JudgeArena's ELO tasks, "
+            "whose ratings are fitted over all battles at once: "
+            + ", ".join(sorted(elo_tasks))
+        )
+
     if not rows and not check:
         logging.warning("No results extracted from JSON files")
         return
 
     # Create DataFrame and save to CSV (if we have results)
     if rows:
+        key_columns = ["model_name", "task", "n_shot", "metric_name", "eval_version", "protocol_variant"]
         df = pd.DataFrame(rows)
-        df = df.drop_duplicates(
-            subset=["model_name", "task", "n_shot", "metric_name", "eval_version", "protocol_variant"], keep="last"
-        )
+        if exclude_samples:
+            df = _pair_clean_with_full(df, key_columns)
+        elif "subset" in df:
+            # Decontaminated runs: one score per subset.
+            df["subset"] = df["subset"].fillna("full")
+            df["n_excluded"] = df["n_excluded"].fillna(0).astype(int)
+            df = df.drop_duplicates(subset=[*key_columns, "subset"], keep="last")
+        else:
+            df = df.drop_duplicates(subset=key_columns, keep="last")
         df.to_csv(output_csv, index=False)
         logging.info(f"Results saved to {output_csv}")
         logging.info(f"Extracted {len(df)} evaluation results")
@@ -1005,7 +1528,17 @@ def collect_results(
         missing_jobs = []
 
         for _, job in jobs_df.iterrows():
-            job_tuple = (job["model_path"], job["task_path"], job["n_shot"], job["eval_version"], job["protocol_variant"])
+            decontaminated_job = job.get("decontaminated")
+            if not isinstance(decontaminated_job, str):  # absent, or NaN
+                decontaminated_job = ""
+            job_tuple = (
+                job["model_path"],
+                job["task_path"],
+                job["n_shot"],
+                job["eval_version"],
+                job["protocol_variant"],
+                decontaminated_job,
+            )
 
             # Check if this job corresponds to one of our completed results
             is_completed = False
@@ -1016,13 +1549,21 @@ def collect_results(
             else:
                 # Try fuzzy matching for model names
                 for completed_job in completed_jobs:
-                    completed_model, completed_task, completed_n_shot, completed_version, completed_variant = completed_job
+                    (
+                        completed_model,
+                        completed_task,
+                        completed_n_shot,
+                        completed_version,
+                        completed_variant,
+                        completed_decontaminated,
+                    ) = completed_job
                     if (completed_version, completed_variant) != (job["eval_version"], job["protocol_variant"]):
                         continue
 
                     if (
                         job["n_shot"] == completed_n_shot
                         and job["task_path"] == completed_task
+                        and decontaminated_job == completed_decontaminated
                         and (
                             str(job["model_path"]).endswith(completed_model)
                             or completed_model in str(job["model_path"])
@@ -1069,4 +1610,5 @@ def main():
         },
         as_positional=False,
         description="OELLM: Multi-cluster evaluation tool for language models",
+        version=version_info(),
     )

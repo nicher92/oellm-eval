@@ -37,7 +37,10 @@ def render(tmp_path, monkeypatch, *, suite="lm_eval", container=False, internal_
     recorder = ('#!/bin/bash\nprintf "%s\\n" "$CUDA_VISIBLE_DEVICES" "$@" >> "$RECORD"\n'
                 '[ -z "${READ_STDIN:-}" ] || cat > /dev/null\n'
                 'if [ -n "${FAIL_TASK:-}" ]; then for a in "$@"; do [ "$a" != "$FAIL_TASK" ] || exit 7; done; fi\n'
-                'exit "${FAIL:-0}"\n')
+                '[ "${FAIL:-0}" = 0 ] || exit "$FAIL"\n'
+                # The job counts an evaluation as done only if it wrote a result.
+                'out=""; prev=""; for a in "$@"; do [ "$prev" != --output_path ] || out="$a"; prev="$a"; done\n'
+                'case "$out" in "") ;; *.json) mkdir -p "$(dirname "$out")"; : > "$out" ;; *) mkdir -p "$out"; : > "$out/results.json" ;; esac\n')
     for name in ("python", "accelerate", "singularity"):
         p = bindir / name
         p.write_text(recorder)
@@ -91,7 +94,8 @@ def test_native_launch(tmp_path, monkeypatch, suite, container, dp, tp, dp_backe
 def test_backend_failure_is_job_failure(tmp_path, monkeypatch, suite):
     script = render(tmp_path, monkeypatch, suite=suite, model_backend="vllm")
     monkeypatch.setenv("FAIL", "42")
-    assert subprocess.run(["bash", str(script)], capture_output=True).returncode == 42
+    # Any failed evaluation fails the array task with status 1.
+    assert subprocess.run(["bash", str(script)], capture_output=True).returncode == 1
 
 
 @pytest.mark.parametrize("variable", ["WORLD_SIZE", "LMEVAL_DP"])
@@ -159,6 +163,8 @@ def test_explicit_ifeval_stopping_policy(tmp_path, monkeypatch, backend, policy)
     # Replace the rendered input task, keeping ordinary renderer coverage.
     for path in (tmp_path/'output').rglob('*.csv'):
         path.write_text(path.read_text().replace(',piqa,', ',ifeval,'))
+    for path in (tmp_path/'output').rglob('*.tsv'):  # what the job reads
+        path.write_text(path.read_text().replace('\tpiqa\t', '\tifeval\t'))
     subprocess.run(['bash', '-n', str(script)], check=True)
     subprocess.run(['bash', str(script)], check=True, capture_output=True)
     argv=(tmp_path/'argv').read_text().splitlines()
@@ -179,12 +185,12 @@ def test_unknown_ifeval_policy_is_rejected(tmp_path,monkeypatch):
         render(tmp_path,monkeypatch,ifeval_stopping_policy='pick-best')
 
 
-@pytest.mark.parametrize('confirmed', [False, True])
-def test_code_execution_acknowledgement_is_explicit(tmp_path, monkeypatch, confirmed):
-    script=render(tmp_path,monkeypatch,model_backend='vllm',confirm_run_unsafe_code=confirmed)
+def test_code_execution_is_acknowledged_for_lm_eval(tmp_path, monkeypatch):
+    # Main confirms code execution for every lm-eval call (MBPP, HumanEval).
+    script=render(tmp_path,monkeypatch,model_backend='vllm')
     subprocess.run(['bash', str(script)],check=True,capture_output=True)
     argv=(tmp_path/'argv').read_text().splitlines()
-    assert ('--confirm_run_unsafe_code' in argv) == confirmed
+    assert '--confirm_run_unsafe_code' in argv
 
 
 def test_hf_evalchemy_is_available_in_complete_container(tmp_path,monkeypatch):
