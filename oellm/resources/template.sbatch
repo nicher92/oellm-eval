@@ -299,6 +299,7 @@ do
                 ${{LM_EVAL_INCLUDE_PATH:+--include_path $$LM_EVAL_INCLUDE_PATH}} \
                 --batch_size auto \
                 --write_out \
+                ${{APPLY_CHAT_TEMPLATE:+--apply_chat_template --fewshot_as_multiturn}} \
                 $$CACHE_ARGS \
                 ${{LIMIT:+--limit $LIMIT}} \
                 ${{decontaminated:+--samples "{samples_dir}/samples-$decontaminated.json"}} \
