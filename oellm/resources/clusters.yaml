@@ -89,3 +89,13 @@ ci: # lambda labs
   QUEUE_LIMIT: 10
   EVAL_CONTAINER_IMAGE: "eval_env-slurm-ci.sif"
   SINGULARITY_ARGS: "--nv"
+
+dellgb:  # DGX Spark nodes (GB10, aarch64); run with --venv_path, no container image
+  hostname_pattern: "dellgb*"
+  EVAL_BASE_DIR: "/home/niclas/oellm-evals"
+  PARTITION: "batch"
+  QUEUE_LIMIT: 50
+  SLURM_MEM: "96G"
+  NODES: "1"
+  # No python3.12-dev on the nodes: Triton compiles its CUDA helper against uv's Python headers.
+  C_INCLUDE_PATH: "/home/niclas/.local/share/uv/python/cpython-3.12.16-linux-aarch64-gnu/include/python3.12"
