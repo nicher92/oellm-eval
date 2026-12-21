@@ -102,7 +102,8 @@ on the IFBench folder on offline nodes.
 }
 ```
 
-Optional keys: `benchmarks` (a subset), `limit` (first N problems per benchmark, language and PolyMath tier,
+Optional keys: `suite` (a suite file or name, e.g. `dev-quick`; default: the full suite),
+`benchmarks` (a subset), `limit` (first N problems per benchmark, language and PolyMath tier,
 for smoke runs), `sampling` (overrides of temperature/top_p/top_k), `max_new_tokens`,
 `include_heldout`, `max_num_seqs`, `gpu_memory_utilization`, `save_token_ids`.
 
@@ -110,6 +111,35 @@ for smoke runs), `sampling` (overrides of temperature/top_p/top_k), `max_new_tok
 before starting if it does not. Models with a shorter native context (for example
 Qwen3-8B-based models at 32k) need validated RoPE scaling or a smaller
 `max_new_tokens`. A smaller budget must then be used for every model in a comparison.
+
+### Quick dev set (`dev-quick`)
+
+A small, fixed slice of every slot that runs today, defined in
+`oellm/resources/posttrain-suite-dev-quick.yaml`:
+
+| benchmark | questions | slot |
+|---|---|---|
+| AIME 2026 | 10 | competition math |
+| PolyMath medium, de/en/es/fr/it/pt | 5 per language = 30 | multilingual math |
+| mAIME 2026, Finnish | 10 | multilingual math |
+| MMLU-ProX-Lite, 10 languages | 10 per language = 100 | knowledge |
+| IFBench | 30 | instruction following |
+
+Same prompts, sources and graders as the full suite. One sample per question and a
+16k-token cap. Subsets are picked by a hash of (seed, question id): the same questions on
+every run, and the same questions in every language for parallel datasets. The manifest
+records the subset and how many questions were available.
+
+```bash
+python -m oellm.posttrain_eval prepare --suite dev-quick --out /path/runs/dev-quick
+```
+
+The case file then has `"suite": "dev-quick"` and `"problems": "/path/runs/dev-quick/problems"`.
+A 16k cap needs `context_length` of at least 16384 plus the longest prompt (20480 is enough).
+
+Run it after every change to the eval code, and on new checkpoints as a sanity check. It is
+never used for selection: at these sizes only large differences show, and it has no held-out
+benchmarks.
 
 ### 3. Generate (GPU allocation, complete vLLM image)
 

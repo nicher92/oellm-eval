@@ -42,7 +42,7 @@ POLYMATH_JUDGE = (Path(__file__).parent / "resources" / "custom_lm_eval_tasks"
                   / "polymath" / "polymath_eval.py")
 ROLES = ("dev", "heldout", "sanity")
 GRADERS = ("math", "multiple_choice", "ifbench")
-SOURCES = ("matharena", "math500", "polymath", "mmlu_prox", "ifbench")
+SOURCES = ("matharena", "math500", "polymath", "mmlu_prox", "ifbench", "maime")
 LETTERS = "ABCDEFGHIJ"
 
 MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
@@ -57,15 +57,30 @@ POLYMATH_QUERY = {
     "it": r"Nota: Per favore, metti la risposta finale nel $\boxed\{\}$.",
     "pt": r"Nota: Por favor, coloque a resposta final no $\boxed\{\}$.",
 }
+# mAIME has no official instruction. Ours, in the question's language so the prompt doesn't
+# push the model into English; native speakers should check them.
+MAIME_QUERY = {
+    "fi": r"Huom: Kirjoita lopullinen vastaus muotoon $\boxed{}$.",
+    "da": r"Bemærk: Skriv det endelige svar i $\boxed{}$.",
+}
 
 
 # --------------------------------------------------------------------------
 # Suite and case
 # --------------------------------------------------------------------------
 
+def suite_file(path=None):
+    """A path, or a suite name: 'dev-quick' -> resources/posttrain-suite-dev-quick.yaml."""
+    if path is None:
+        return SUITE_PATH
+    path = Path(path)
+    named = SUITE_PATH.with_name(f"posttrain-suite-{path}.yaml")
+    return named if not path.exists() and path.parent == Path(".") and named.exists() else path
+
+
 def load_suite(path=None):
     import yaml
-    suite = yaml.safe_load(Path(path or SUITE_PATH).read_text())
+    suite = yaml.safe_load(suite_file(path).read_text())
     if suite.get("version") != 1:
         raise ValueError("Unsupported suite version")
     defaults = suite.get("defaults", {})
@@ -78,6 +93,12 @@ def load_suite(path=None):
             raise ValueError(f"Invalid sample count for {name}")
         if spec["source"] == "polymath" and set(spec["languages"]) - set(POLYMATH_QUERY):
             raise ValueError(f"No PolyMath instruction for some languages of {name}")
+        if spec["source"] == "maime" and set(spec["languages"]) - set(MAIME_QUERY):
+            raise ValueError(f"No mAIME instruction for some languages of {name}")
+        subset = spec.get("subset")
+        if subset is not None and (not isinstance(subset, dict) or type(subset.get("n")) is not int
+                                   or subset["n"] < 1 or type(subset.get("seed", 0)) is not int):
+            raise ValueError(f"subset of {name} must be {{n: <int >= 1>, seed: <int>}}")
         benchmarks[name] = spec
     return dict(defaults=defaults, benchmarks=benchmarks)
 
@@ -143,10 +164,10 @@ def problems_from_source(name, spec, load):
     elif source == "polymath":
         for language in spec["languages"]:
             for tier in spec["tiers"]:
-                for r in load(language, tier):
+                for position, r in enumerate(load(language, tier)):
                     yield problem_row(name, spec, r["id"], language,
                                       r["question"] + "\n" + POLYMATH_QUERY[language],
-                                      str(r["answer"]), tier=tier)
+                                      str(r["answer"]), tier=tier, parallel_id=f"{tier}-{position}")
     elif source == "mmlu_prox":
         for language in spec["languages"]:
             for index, r in enumerate(load(language, spec.get("split", "test"))):
@@ -160,11 +181,32 @@ def problems_from_source(name, spec, load):
                 prompt = f"{MC_INSTRUCTION}\n\nQuestion: {r['question']}\n\nOptions:\n{listing}"
                 yield problem_row(name, spec, f"{language}-{index:04d}", language, prompt, gold,
                                   n_options=len(options), category=r.get("category"),
-                                  source_id=r.get("question_id_src"))
+                                  source_id=r.get("question_id_src"), parallel_id=str(index))
     elif source == "ifbench":
         for r in load(None, "train"):
             yield problem_row(name, spec, str(r["key"]), "en", r["prompt"],
                               dict(instruction_id_list=r["instruction_id_list"], kwargs=r["kwargs"]))
+    elif source == "maime":  # LumiOpen/mAIME20xx: <lang>_combined = parts I + II
+        for language in spec["languages"]:
+            for r in load(f"{language}_combined", spec.get("split", "test")):
+                yield problem_row(name, spec, f"{language}-{r['id']}", language,
+                                  r["question"] + "\n\n" + MAIME_QUERY[language], str(r["solution"]),
+                                  parallel_id=str(r["id"]))
+
+
+def take_subset(rows, subset):
+    """The same n problems per language on every run: problems are ranked by a hash of
+    (seed, parallel id), so parallel datasets get the same questions in every language."""
+    if not subset:
+        return rows
+    def rank(row):
+        pid = row["meta"].get("parallel_id", row["id"])
+        return hashlib.sha256(f"{subset.get('seed', 0)}:{pid}".encode()).hexdigest()
+    keep = set()
+    for language in {r["language"] for r in rows}:
+        group = sorted((r for r in rows if r["language"] == language), key=rank)
+        keep.update(r["key"] for r in group[:subset["n"]])
+    return [r for r in rows if r["key"] in keep]  # original order
 
 
 def write_problems(directory, suite, names, loader_for, revisions):
@@ -176,10 +218,13 @@ def write_problems(directory, suite, names, loader_for, revisions):
         rows = list(problems_from_source(name, spec, loader_for(spec)))
         if not rows or len({r["key"] for r in rows}) != len(rows):
             raise ValueError(f"Empty benchmark or duplicate problem ids: {name}")
+        available = len(rows)
+        rows = take_subset(rows, spec.get("subset"))
         path = directory / f"{name}.jsonl"
         write_jsonl(path, rows)
         manifest[name] = dict(dataset=spec["dataset"], revision=revisions.get(spec["dataset"]),
-                              rows=len(rows), sha256=sha(path))
+                              rows=len(rows), sha256=sha(path),
+                              **({"subset": spec["subset"], "rows_available": available} if spec.get("subset") else {}))
     save(directory / "manifest.json", dict(benchmarks=manifest))
 
 
@@ -750,7 +795,7 @@ def main():
     parser.add_argument("action", choices=["prepare", "generate", "grade", "report", "compare"])
     parser.add_argument("--case", type=Path)
     parser.add_argument("--out", type=Path, help="prepare: run directory")
-    parser.add_argument("--suite", type=Path)
+    parser.add_argument("--suite", help="prepare: suite file or name, e.g. dev-quick (default: the full suite)")
     parser.add_argument("--benchmarks", help="prepare: comma-separated subset")
     parser.add_argument("--include-heldout", action="store_true")
     parser.add_argument("--budget", default="full", help="compare: 'full' or a budget such as 32768")

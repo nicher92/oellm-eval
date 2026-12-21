@@ -61,8 +61,26 @@ def fake_loader(spec):
     def load(config, split):
         return {"matharena": MATHARENA, "mmlu_prox": MMLU, "ifbench": IFBENCH,
                 "math500": [dict(unique_id="test/algebra/1.json", problem="Solve x+1=2.", answer="1")],
-                "polymath": [dict(id=f"{split}-{config}-0", question="1+1?", answer="2")]}[spec["source"]]
+                "polymath": [dict(id=f"{split}-{config}-0", question="1+1?", answer="2")],
+                "maime": [dict(id=0, question="Laske 1+1.", solution="2")]}[spec["source"]]
     return load
+
+
+def many_rows_loader(spec):
+    """40 parallel problems per language and tier, enough to take subsets from."""
+    def load(config, split):
+        if spec["source"] == "polymath":
+            return [dict(id=f"{split}-{config}-{i}", question=f"q{i}", answer=str(i)) for i in range(40)]
+        if spec["source"] == "mmlu_prox":
+            return [dict(question=f"q{i}", answer="A", answer_index=0, category="x", question_id_src=i,
+                         **{f"option_{j}": ("a" if j == 0 else "N/A") for j in range(10)}) for i in range(40)]
+        if spec["source"] == "maime":
+            return [dict(id=i, question=f"Laske {i}.", solution=str(i)) for i in range(30)]
+        return [dict(problem_idx=i, problem=f"p{i}", answer=str(i)) for i in range(30)] \
+            if spec["source"] == "matharena" else \
+            [dict(key=i, prompt=f"p{i}", instruction_id_list=[], kwargs=[]) for i in range(300)]
+    return load
+
 
 
 class GraderTests(unittest.TestCase):
@@ -113,6 +131,44 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(len(poly), 12)  # six languages x two tiers
         german = next(p for p in poly if p["language"] == "de")
         self.assertTrue(german["prompt"].endswith(r"Antwort in $\boxed\{\}$."))
+
+    def test_dev_quick_takes_fixed_parallel_subsets(self):
+        suite = pe.load_suite("dev-quick")  # by name
+        self.assertEqual(pe.suite_file("dev-quick").name, "posttrain-suite-dev-quick.yaml")
+        self.assertTrue(all(spec["role"] != "heldout" for spec in suite["benchmarks"].values()))
+        with tempfile.TemporaryDirectory() as tmp:
+            for run in ("a", "b"):
+                pe.write_problems(Path(tmp) / run, suite, list(suite["benchmarks"]), many_rows_loader, {})
+            manifest = json.loads((Path(tmp) / "a" / "manifest.json").read_text())["benchmarks"]
+            rows = {run: {n: read_jsonl(Path(tmp) / run / f"{n}.jsonl") for n in manifest} for run in "ab"}
+        self.assertEqual({n: m["rows"] for n, m in manifest.items()},
+                         dict(aime_2026=10, polymath_medium=30, maime_2026_fi=10, mmlu_prox_lite=100, ifbench=30))
+        self.assertEqual(manifest["mmlu_prox_lite"]["rows_available"], 400)
+        self.assertEqual(manifest["mmlu_prox_lite"]["subset"], dict(n=10, seed=0))
+        self.assertEqual(rows["a"], rows["b"])  # same questions on every run
+        # parallel datasets: the same questions in every language
+        picked = {}
+        for r in rows["a"]["mmlu_prox_lite"]:
+            picked.setdefault(r["language"], set()).add(r["meta"]["parallel_id"])
+        self.assertEqual(len({frozenset(v) for v in picked.values()}), 1)
+        self.assertEqual(len(picked), 10)
+        fi = rows["a"]["maime_2026_fi"][0]
+        self.assertEqual(fi["language"], "fi")
+        self.assertTrue(fi["key"].startswith("maime_2026_fi/fi-"))
+        self.assertTrue(fi["prompt"].endswith(r"muotoon $\boxed{}$."))
+
+    def test_subset_depends_on_seed_and_is_validated(self):
+        rows = [pe.problem_row("b", dict(grader="math"), str(i), "en", "p", "1") for i in range(50)]
+        a = pe.take_subset(rows, dict(n=5, seed=0))
+        self.assertEqual(len(a), 5)
+        self.assertNotEqual(a, pe.take_subset(rows, dict(n=5, seed=1)))
+        self.assertEqual(pe.take_subset(rows, None), rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "s.yaml"
+            bad.write_text("version: 1\nbenchmarks:\n  x: {role: dev, source: math500, grader: math, "
+                           "samples: 1, subset: {n: 0}}\n")
+            with self.assertRaises(ValueError):
+                pe.load_suite(bad)
 
     def test_post_trained_model_needs_its_own_template(self):
         with self.assertRaises(ValueError):

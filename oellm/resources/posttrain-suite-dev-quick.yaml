@@ -1,0 +1,68 @@
+# Quick dev set: a small, fixed slice of every tournament slot that posttrain_eval runs today.
+#
+# Same prompts, sources and graders as the full suite (posttrain-suite.yaml); differences:
+# fixed subsets, one sample per question, a 16k-token cap. Uses:
+#   - smoke test after any change to the eval code: every benchmark must run, grade and report;
+#   - sanity check per checkpoint: catches collapse, a wrong chat template, the wrong language.
+# Never used for selection: at these sizes only large differences show. No held-out benchmarks.
+#
+# subset: n problems per language (per benchmark if single-language), picked by a hash of
+# (seed, question id). The same questions every run, and the same questions in every language
+# for parallel datasets (PolyMath, MMLU-ProX). The ids are in the prepared problems/*.jsonl.
+#
+# Slots not here yet (no port in posttrain_eval): GPQA, LiveCodeBench, Multi-IF, chat,
+# WMT24++, BFCL, retention (lm-eval task groups), RULER.
+#
+#   prepare:  python -m oellm.posttrain_eval prepare --suite dev-quick --out RUN_DIR
+#   case:     "suite": "dev-quick"
+
+version: 1
+
+defaults:
+  max_new_tokens: 16384
+  budgets: [4096, 8192, 16384]
+  temperature: 0.6
+  top_p: 0.95
+  top_k: 0
+  infra_loss_limit: 0.10
+  samples: 1
+
+benchmarks:
+  aime_2026:                     # slot 1, competition math: 10 questions
+    role: dev
+    source: matharena
+    dataset: MathArena/aime_2026
+    grader: math
+    extract: last
+    subset: {n: 10, seed: 0}
+  polymath_medium:               # slot 2, multilingual math: 5 per language x 6 = 30
+    role: dev
+    source: polymath
+    dataset: Qwen/PolyMath
+    languages: [de, en, es, fr, it, pt]
+    tiers: [medium]
+    grader: math
+    extract: first               # official PolyMath extraction, as in the full suite
+    subset: {n: 5, seed: 0}
+  maime_2026_fi:                 # slot 2, Finnish math: 10 questions
+    role: dev
+    source: maime
+    dataset: LumiOpen/mAIME2026
+    languages: [fi]
+    grader: math
+    extract: last
+    subset: {n: 10, seed: 0}
+  mmlu_prox_lite:                # slot 5, knowledge: 10 per language x 10 = 100
+    role: dev
+    source: mmlu_prox
+    dataset: li-lab/MMLU-ProX-Lite
+    split: test
+    languages: [cs, de, en, es, fr, hu, it, pt, sr, uk]
+    grader: multiple_choice
+    subset: {n: 10, seed: 0}
+  ifbench:                       # slot 6, instruction following: 30 prompts
+    role: dev
+    source: ifbench
+    dataset: allenai/IFBench_test
+    grader: ifbench
+    subset: {n: 30, seed: 0}

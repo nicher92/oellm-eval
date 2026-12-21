@@ -1,0 +1,78 @@
+# Grader test cases: (model output, gold answer) -> the verdict a careful human grader would give.
+# Collected from traps found in the evalcheck dataset reviews. Add a case whenever a review or a
+# trace audit finds a new one. Strings are single-quoted so LaTeX backslashes stay literal
+# (write '' for a single quote inside a string).
+#
+# Fields: id, grader (math | multiple_choice), category, output (text after </think>, unless
+# think: true), gold, expected (true = should be graded correct), source, note (optional),
+# n_options (multiple_choice only), think (true: output is the full text incl. reasoning),
+# math_type (set | interval | tuple | equation; only Marin's verifyit uses it, default scalar).
+
+# --- integers stored as strings / with units --------------------------------------------------
+- {id: int-zero-pad-gold, grader: math, category: integer format, output: 'So the answer is \boxed{25}.', gold: '025', expected: true, source: 'AIME 2024 rows 7,15,18,23-26'}
+- {id: int-zero-pad-output, grader: math, category: integer format, output: '\boxed{062}', gold: '62', expected: true, source: 'mAIME 2026'}
+- {id: int-degree-gold, grader: math, category: integer format, output: '\boxed{336}', gold: '336^\circ', expected: true, source: 'mAIME 2025 id 19'}
+- {id: int-degree-output, grader: math, category: integer format, output: '\boxed{336^\circ}', gold: '336', expected: true, source: 'mAIME 2025 id 19'}
+- {id: int-degree-hmmt, grader: math, category: integer format, output: '\boxed{74}', gold: '74^\circ', expected: true, source: 'HMMT Feb 2026 row 27'}
+- {id: int-text-wrapper, grader: math, category: integer format, output: '\boxed{\text{7}}', gold: '7', expected: true, source: 'common model output'}
+- {id: int-units-gold, grader: math, category: integer format, output: '\boxed{864}', gold: '864 \mbox{ inches}^2', expected: true, source: 'MATH500 row 257'}
+- {id: int-thousands-latex, grader: math, category: integer format, output: '\boxed{10080}', gold: '10,\!080', expected: true, source: 'MATH500 row 198'}
+- {id: int-ordinal-words, grader: math, category: integer format, output: '\boxed{12\text{th grade}}', gold: '12', expected: true, source: 'MATH500 row 379'}
+
+# --- symbolic equivalence ------------------------------------------------------------------------
+- {id: sym-surd-simplified, grader: math, category: symbolic equivalence, output: '\boxed{\frac{2\sqrt{435}}{3}}', gold: '\frac{\sqrt{1740}}{3}', expected: true, source: 'HMMT Feb 2026 row 30'}
+- {id: sym-rationalised, grader: math, category: symbolic equivalence, output: '\boxed{\frac{\sqrt{570}}{12}}', gold: '\sqrt{\frac{95}{24}}', expected: true, source: 'HMMT Feb 2025 row 30'}
+- {id: sym-pi-rewritten, grader: math, category: symbolic equivalence, output: '\boxed{\frac{\pi-2}{\pi}}', gold: '1-\frac{2}{\pi}', expected: true, source: 'HMMT Feb 2025 row 8'}
+- {id: sym-factorial-order, grader: math, category: symbolic equivalence, output: '\boxed{26!\cdot 2^{25}}', gold: '2^{25}\cdot 26!', expected: true, source: 'HMMT Feb 2025 row 17'}
+- {id: sym-implicit-mult, grader: math, category: symbolic equivalence, output: '\boxed{50-\frac{50}{2^{101}-1}}', gold: '50(1 - \frac{1}{2^{101} - 1})', expected: true, source: 'HMMT Feb 2026 row 9'}
+- {id: sym-cube-root, grader: math, category: symbolic equivalence, output: '\boxed{\frac{1}{\sqrt[3]{3+\sqrt{6}}}}', gold: '(3+\sqrt{6})^{-1/3}', expected: true, source: 'HMMT Feb 2026 row 7'}
+- {id: sym-nested-braces, grader: math, category: symbolic equivalence, output: '\boxed{\frac{1}{\sqrt{2}}}', gold: '\frac{\sqrt{2}}{2}', expected: true, source: 'common model output'}
+- {id: sym-mixed-number, grader: math, category: symbolic equivalence, output: '\boxed{\frac{9}{5}}', gold: '1\frac{4}{5}', expected: true, source: 'MATH500 row 264'}
+- {id: sym-frac-no-braces, grader: math, category: symbolic equivalence, output: '\boxed{\frac{5}{9}}', gold: '\frac 59', expected: true, source: 'MATH500 row 235'}
+- {id: sym-decimal-vs-frac, grader: math, category: symbolic equivalence, output: '\boxed{0.75}', gold: '\dfrac{3}{4}', expected: true, source: 'MATH500 row 162'}
+- {id: sym-equation, grader: math, math_type: equation, category: symbolic equivalence, output: '\boxed{y=-2x}', gold: 'y = -2x', expected: true, source: 'MATH500 row 492'}
+
+# --- must be graded WRONG --------------------------------------------------------------------------
+- {id: wrong-intermediate-value, grader: math, category: must be wrong, output: '\boxed{\frac{288}{5}}', gold: '293', expected: false, source: 'AIME 2025 (asks m+n)', note: 'boxed m/n instead of m+n'}
+- {id: wrong-close-surd, grader: math, category: must be wrong, output: '\boxed{\frac{\sqrt{1740}}{2}}', gold: '\frac{\sqrt{1740}}{3}', expected: false, source: 'near miss'}
+- {id: wrong-close-pi, grader: math, category: must be wrong, output: '\boxed{1-\frac{1}{\pi}}', gold: '1-\frac{2}{\pi}', expected: false, source: 'near miss'}
+- {id: wrong-decimal-for-exact, grader: math, category: must be wrong, output: '\boxed{0.3634}', gold: '1-\frac{2}{\pi}', expected: false, source: 'HMMT Feb 2025 row 8', note: 'policy: a rounded decimal is not the exact answer asked for'}
+- {id: wrong-off-by-one, grader: math, category: must be wrong, output: '\boxed{886}', gold: '885', expected: false, source: 'near miss'}
+- {id: wrong-open-vs-closed, grader: math, math_type: interval, category: must be wrong, output: '\boxed{(-\infty,3)}', gold: '(-\infty, 3]', expected: false, source: 'MATH500 intervals'}
+- {id: wrong-incomplete-set, grader: math, math_type: set, category: must be wrong, output: '\boxed{\{2,3\}}', gold: '\{2,3,7\}', expected: false, source: 'near miss'}
+
+# --- sets, lists, tuples, intervals, matrices --------------------------------------------------
+- {id: set-order, grader: math, math_type: set, category: sets and structures, output: '\boxed{\{7,3,2\}}', gold: '\{2,3,7\}', expected: true, source: 'PolyMath sets'}
+- {id: set-gold-lost-braces, grader: math, math_type: set, category: sets and structures, output: '\boxed{\{2,3,7\}}', gold: '{2,3,7}', expected: true, source: 'PolyMath row 97'}
+- {id: list-order-free, grader: math, math_type: set, category: sets and structures, output: '\boxed{2, 1}', gold: '1, 2', expected: true, source: 'HMMT Feb 2025 row 10'}
+- {id: interval-same, grader: math, math_type: interval, category: sets and structures, output: '\boxed{(-\infty,3]}', gold: '(-\infty, 3]', expected: true, source: 'MATH500 rows 293, 307, 431'}
+- {id: tuple-left-right, grader: math, math_type: tuple, category: sets and structures, output: '\boxed{\left(3,\frac{\pi}{2}\right)}', gold: '(3, \frac{\pi}{2})', expected: true, source: 'MATH500 rows 0, 218'}
+- {id: pmatrix, grader: math, category: sets and structures, output: '\boxed{\begin{pmatrix}1\\2\end{pmatrix}}', gold: '\begin{pmatrix} 1 \\ 2 \end{pmatrix}', expected: true, source: 'MATH500 rows 298, 408'}
+- {id: plus-minus, grader: math, math_type: set, category: sets and structures, output: '\boxed{1+\sqrt{2}, 1-\sqrt{2}}', gold: '1\pm\sqrt{2}', expected: true, source: 'MATH500 row 422'}
+
+# --- European number formats (answers written in fi/de/sv/...) -----------------------------------
+- {id: eu-decimal-comma, grader: math, category: European number format, output: '\boxed{3,5}', gold: '3.5', expected: true, source: 'GSM8K review', note: 'decimal comma, as a Finnish or German answer writes it'}
+- {id: eu-thousands-dot, grader: math, category: European number format, output: '\boxed{1.218}', gold: '1218', expected: true, source: 'GSM8K review', note: 'German thousands separator; ambiguous with English 1.218'}
+- {id: eu-thousands-space, grader: math, category: European number format, output: '\boxed{1\,000}', gold: '1000', expected: true, source: 'GSM8K review'}
+- {id: eu-thousands-dot-round, grader: math, category: European number format, output: '\boxed{1.000}', gold: '1000', expected: true, source: 'GSM8K review', note: 'German 1.000 = 1000; English reading is 1.0'}
+
+# --- extraction --------------------------------------------------------------------------------------
+- {id: extract-last-boxed, grader: math, category: extraction, output: 'First guess \boxed{5}, but rechecking, the answer is \boxed{7}.', gold: '7', expected: true, source: 'common model output'}
+- {id: extract-no-boxed, grader: math, category: extraction, output: 'The answer is 7.', gold: '7', expected: false, source: 'policy', note: 'policy: the prompt requires \boxed{}'}
+- {id: extract-boxed-no-braces, grader: math, category: extraction, output: 'The answer is \boxed 7', gold: '7', expected: true, source: 'common model output'}
+- {id: extract-after-think, grader: math, category: extraction, think: true, output: 'Maybe \boxed{3}? No.</think>The answer is \boxed{7}.', gold: '7', expected: true, source: 'reasoning model', note: 'only the text after </think> counts'}
+- {id: extract-only-in-think, grader: math, category: extraction, think: true, output: 'So it is \boxed{7}.</think>Done.', gold: '7', expected: false, source: 'policy', note: 'policy: an answer only inside the reasoning does not count'}
+
+# --- multiple choice ----------------------------------------------------------------------------------
+- {id: mc-answer-is, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'The answer is (C).', gold: 'C', expected: true, source: 'MMLU-ProX style'}
+- {id: mc-answer-colon, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'Answer: C', gold: 'C', expected: true, source: 'MMLU-ProX style'}
+- {id: mc-boxed, grader: multiple_choice, category: multiple choice, n_options: 4, output: '\boxed{C}', gold: 'C', expected: true, source: 'common model output'}
+- {id: mc-boxed-text-paren, grader: multiple_choice, category: multiple choice, n_options: 4, output: '\boxed{\text{(C)}}', gold: 'C', expected: true, source: 'common model output'}
+- {id: mc-changed-mind, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'I first thought the answer is B, but the answer is C.', gold: 'C', expected: true, source: 'common model output'}
+- {id: mc-lowercase-letter, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'answer: c', gold: 'C', expected: true, source: 'common model output'}
+- {id: mc-markdown-bold, grader: multiple_choice, category: multiple choice, n_options: 4, output: '**Answer:** C', gold: 'C', expected: true, source: 'common model output'}
+- {id: mc-finnish, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'Vastaus: C', gold: 'C', expected: true, source: 'answer written in Finnish'}
+- {id: mc-german, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'Die Antwort ist (C).', gold: 'C', expected: true, source: 'answer written in German'}
+- {id: mc-swedish, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'Svar: C', gold: 'C', expected: true, source: 'answer written in Swedish'}
+- {id: mc-not-a-choice, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'The answer is a number larger than 7.', gold: 'A', expected: false, source: 'false positive guard'}
+- {id: mc-out-of-range, grader: multiple_choice, category: multiple choice, n_options: 4, output: 'Answer: E', gold: 'C', expected: false, source: 'false positive guard'}
