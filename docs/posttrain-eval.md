@@ -12,15 +12,26 @@ lengths and truncation rates. The suite is in
 |---|---|---|---|---|
 | AIME 2025, AIME 2026 | dev | 30 each | 16 | `\boxed{}` + PolyMath `math_equal` |
 | HMMT Feb 2025 | dev | 30 | 16 | same |
-| PolyMath medium + high (de en es fr it pt) | dev | 125 per tier per language | 4 | official PolyMath extraction and judge |
+| PolyMath medium + high (de en es fr it pt) | dev | 125 per tier per language | 2 | official PolyMath extraction and judge |
+| mAIME 2025 (cs da de fi sk sv), mAIME 2026 (da fi) | dev | 30 per language | 4 | as AIME |
+| GPQA Diamond, English (`gpqa_diamond_en`) and Finnish (`gpqa_diamond_fi`) | dev | 198 each | 4 | option letter (`Answer:` / `Vastaus:` line) |
 | MMLU-ProX-Lite test (cs de en es fr hu it pt sr uk) | dev | 588 per language | 1 | option letter |
-| IFBench | dev | 300 | 4 | IFBench strict, prompt level |
+| IFBench, with and without thinking (`ifbench`, `ifbench_nothink`) | dev | 300 | 4 | IFBench strict, prompt level |
 | HMMT Feb 2026 | heldout | 30 | 16 | as AIME |
 | PolyMath top tier | heldout | 125 per language | 4 | as PolyMath |
 | MATH-500 | sanity | 500 | 1 | as AIME |
 
-Defaults: temperature 0.6, top_p 0.95, 65,536 output tokens, budgets 8k/16k/32k/64k.
-A case can override the sampling settings and the output budget per model.
+Defaults: temperature 0.6, top_p 0.95, 65,536 output tokens, budgets 8k/16k/32k/64k,
+thinking on. A case can override the sampling settings and the output budget per model.
+
+**Thinking.** Each benchmark sets `thinking` (default `true`), passed to the chat template
+as `enable_thinking`. A benchmark run in both modes is two entries; the second ends in
+`_nothink`. A no-thinking benchmark is refused if the model's chat template ignores the switch.
+
+**GPQA** uses the prompts and answer order of oellm's lighteval task
+(`custom_lighteval_tasks/reasoning/reasoning.py`), sampled here instead. The English set is
+gated: accept its terms on the Hub and set `HF_TOKEN` where problems are prepared. The mAIME
+instructions for cs, de, sk and sv are ours and should be checked by native speakers.
 
 **Roles.** `dev` scores are what the team iterates against. `heldout` names are
 public so training data can be decontaminated against them, but they are only
@@ -30,7 +41,46 @@ harness: a reference model must land near its published score.
 
 **Not here yet.** LiveCodeBench and IFEval stay on the existing routes (task group
 `reasoning`, `--eval_version v0.02`). A multilingual instruction-following benchmark
-is still open. PolyMath has no Nordic languages; MMLU-ProX covers more EU languages.
+is still open.
+
+## Through `oellm-eval schedule`
+
+Each benchmark is a task in a task group with `suite: posttrain`:
+
+| task group | benchmarks |
+|---|---|
+| `posttrain-dev-quick` | every benchmark of the quick suite (names end in `_quick`) |
+| `posttrain-math` | aime_2025, aime_2026, hmmt_feb_2025, polymath, maime_2025, maime_2026 |
+| `posttrain-science` | gpqa_diamond_en, gpqa_diamond_fi |
+| `posttrain-knowledge` | mmlu_prox_lite |
+| `posttrain-if` | ifbench, ifbench_nothink |
+| `posttrain-heldout` | hmmt_feb_2026, polymath_top (once, for a frozen model) |
+| `posttrain-sanity` | math500 |
+
+The super group `posttrain-v1` runs the policy v1 slots implemented so far: the posttrain
+groups above (not held-out or sanity), m-ArenaHard v2 EU (`posttrain-chat`, JudgeArena) and
+the retention groups (MultiBLiMP, Belebele, Global-MMLU Lite, Global PIQA, FLORES bpb).
+
+```bash
+oellm-eval schedule --models <model> --task_groups posttrain-dev-quick \
+  --venv_path <venv with vLLM, lm-eval and the grader dependencies> \
+  --model_backend vllm --model_args gpu_memory_utilization=0.8
+```
+
+- `schedule` prepares the problems on the login node (pinned revisions, hashes) into
+  `<run folder>/posttrain-problems`, then submits one array row per model and benchmark.
+- A row runs `python -m oellm.posttrain_eval run`: generate, grade, report. Jobs import
+  `posttrain_eval` from the scheduling checkout when it is one.
+- Runs go to `$EVAL_OUTPUT_DIR/posttrain-runs/<model>/<benchmark>`, a fixed folder: a job
+  cut off by the time limit resumes when resubmitted (`collect --check`, then
+  `schedule --eval_csv_path <missing.csv>`). An unfinished generation writes no report, so
+  `collect` counts it as missing. Jobs with posttrain rows get a 23:59 time limit.
+- `--model_args` takes `gpu_memory_utilization`, `max_num_seqs` and `dtype=bfloat16`;
+  `--data_parallel_size` and `--tensor_parallel_size` set the replicas.
+- IFBench needs `IFBENCH_PATH` (an IFBench checkout with its NLTK data) in the environment,
+  for example in the cluster's entry in `clusters.yaml`.
+- `collect` reads each run's `report.json` (avg@k accuracy). The per-question scores for
+  paired comparisons stay in the report.
 
 ## Outcomes
 
@@ -122,8 +172,9 @@ A small, fixed slice of every slot that runs today, defined in
 | AIME 2026 | 10 | competition math |
 | PolyMath medium, de/en/es/fr/it/pt | 5 per language = 30 | multilingual math |
 | mAIME 2026, Finnish | 10 | multilingual math |
+| GPQA Diamond, English and Finnish | 10 each, the same questions | science |
 | MMLU-ProX-Lite, 10 languages | 10 per language = 100 | knowledge |
-| IFBench | 30 | instruction following |
+| IFBench, with and without thinking | 30 each | instruction following |
 
 Same prompts, sources and graders as the full suite. One sample per question and a
 16k-token cap. Subsets are picked by a hash of (seed, question id): the same questions on

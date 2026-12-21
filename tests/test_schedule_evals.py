@@ -30,9 +30,12 @@ def schedule_env(tmp_path):
 @pytest.mark.parametrize("n_shot", [None, 0])
 @pytest.mark.parametrize("task_groups", ALL_TASK_GROUPS)
 def test_schedule_evals(tmp_path, n_shot, task_groups):
+    # posttrain benchmarks run on vLLM; their problems are prepared from the Hub (patched here).
+    posttrain = _config["task_groups"][task_groups].get("suite") == "posttrain"
     with (
         patch("oellm.main._load_cluster_env"),
         patch("oellm.main._num_jobs_in_queue", return_value=0),
+        patch("oellm.posttrain_eval.prepare_for_schedule"),
         patch.dict(os.environ, {"EVAL_OUTPUT_DIR": str(tmp_path)}),
     ):
         schedule_evals(
@@ -42,6 +45,7 @@ def test_schedule_evals(tmp_path, n_shot, task_groups):
             skip_checks=True,
             venv_path=str(Path(sys.prefix)),
             dry_run=True,
+            **({"model_backend": "vllm"} if posttrain else {}),
         )
 
 

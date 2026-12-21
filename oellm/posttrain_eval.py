@@ -42,7 +42,10 @@ POLYMATH_JUDGE = (Path(__file__).parent / "resources" / "custom_lm_eval_tasks"
                   / "polymath" / "polymath_eval.py")
 ROLES = ("dev", "heldout", "sanity")
 GRADERS = ("math", "multiple_choice", "ifbench")
-SOURCES = ("matharena", "math500", "polymath", "mmlu_prox", "ifbench", "maime")
+SOURCES = ("matharena", "math500", "polymath", "mmlu_prox", "ifbench", "maime", "gpqa")
+# Room for the prompt: a run's context is the benchmark's output budget plus this.
+PROMPT_ALLOWANCE = 8192
+REPORT_SCHEMA = "oellm-posttrain-report-1"
 LETTERS = "ABCDEFGHIJ"
 
 MATH_INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
@@ -62,6 +65,16 @@ POLYMATH_QUERY = {
 MAIME_QUERY = {
     "fi": r"Huom: Kirjoita lopullinen vastaus muotoon $\boxed{}$.",
     "da": r"Bemærk: Skriv det endelige svar i $\boxed{}$.",
+    "cs": r"Poznámka: Konečnou odpověď napište do $\boxed{}$.",
+    "de": r"Hinweis: Schreiben Sie die endgültige Antwort in $\boxed{}$.",
+    "sk": r"Poznámka: Konečnú odpoveď napíšte do $\boxed{}$.",
+    "sv": r"Obs: Skriv det slutgiltiga svaret i $\boxed{}$.",
+}
+# Verbatim from oellm's lighteval GPQA task (custom_lighteval_tasks/reasoning/reasoning.py):
+# en is lighteval's gpqa:diamond, fi the LumiOpen fork's gpqa-fi:diamond.
+GPQA_INSTRUCTION = {
+    "en": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: $LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.",
+    "fi": "Vastaa seuraavaan monivalintakysymykseen. Vastauksesi viimeisen rivin tulee olla muotoa: 'Vastaus: $KIRJAIN' (ilman lainausmerkkejä), jossa KIRJAIN on A, B, C tai D. Ajattele vaihe vaiheelta ennen vastaamista.",
 }
 
 
@@ -69,13 +82,27 @@ MAIME_QUERY = {
 # Suite and case
 # --------------------------------------------------------------------------
 
+def suite_files():
+    return sorted(SUITE_PATH.parent.glob("posttrain-suite*.yaml"))
+
+
+def suite_for_benchmark(name):
+    """The suite file defining a benchmark; names are unique across all suite files."""
+    found = [path for path in suite_files() if name in load_suite(path)["benchmarks"]]
+    if len(found) != 1:
+        raise ValueError(f"Benchmark {name!r} is defined in {len(found)} suite files, expected one")
+    return found[0]
+
+
 def suite_file(path=None):
     """A path, or a suite name: 'dev-quick' -> resources/posttrain-suite-dev-quick.yaml."""
     if path is None:
         return SUITE_PATH
     path = Path(path)
+    if path.exists() or path.parent != Path("."):
+        return path
     named = SUITE_PATH.with_name(f"posttrain-suite-{path}.yaml")
-    return named if not path.exists() and path.parent == Path(".") and named.exists() else path
+    return named if named.exists() else path
 
 
 def load_suite(path=None):
@@ -95,6 +122,11 @@ def load_suite(path=None):
             raise ValueError(f"No PolyMath instruction for some languages of {name}")
         if spec["source"] == "maime" and set(spec["languages"]) - set(MAIME_QUERY):
             raise ValueError(f"No mAIME instruction for some languages of {name}")
+        if spec["source"] == "gpqa" and spec.get("language") not in GPQA_INSTRUCTION:
+            raise ValueError(f"No GPQA instruction for the language of {name}")
+        spec.setdefault("thinking", True)
+        if type(spec["thinking"]) is not bool:
+            raise ValueError(f"thinking of {name} must be true or false")
         subset = spec.get("subset")
         if subset is not None and (not isinstance(subset, dict) or type(subset.get("n")) is not int
                                    or subset["n"] < 1 or type(subset.get("seed", 0)) is not int):
@@ -186,12 +218,32 @@ def problems_from_source(name, spec, load):
         for r in load(None, "train"):
             yield problem_row(name, spec, str(r["key"]), "en", r["prompt"],
                               dict(instruction_id_list=r["instruction_id_list"], kwargs=r["kwargs"]))
+    elif source == "gpqa":  # one language per benchmark: the English and Finnish sets are separate repos
+        language = spec["language"]
+        for r in load(spec.get("config"), "train"):
+            choices, gold = gpqa_choices(r)
+            listing = "\n".join(f"{LETTERS[j]}) {choice}" for j, choice in enumerate(choices))
+            prompt = f"{GPQA_INSTRUCTION[language]}\n\n{r['Question'].strip()}\n\n{listing}"
+            # GPQA's "Record ID" is shared by a translation, so quick subsets pick the same questions.
+            problem_id = str(r.get("Record ID") or hashlib.sha256(r["Question"].strip().encode()).hexdigest()[:12])
+            yield problem_row(name, spec, problem_id, language, prompt, LETTERS[gold],
+                              n_options=len(choices), parallel_id=problem_id)
     elif source == "maime":  # LumiOpen/mAIME20xx: <lang>_combined = parts I + II
         for language in spec["languages"]:
             for r in load(f"{language}_combined", spec.get("split", "test")):
                 yield problem_row(name, spec, f"{language}-{r['id']}", language,
                                   r["question"] + "\n\n" + MAIME_QUERY[language], str(r["solution"]),
                                   parallel_id=str(r["id"]))
+
+
+def gpqa_choices(record):
+    """Answer order fixed by a hash of the question, as in oellm's lighteval GPQA task."""
+    import random
+    seed = int.from_bytes(hashlib.sha256(record["Question"].strip().encode()).digest()[:8], "big")
+    gold = random.Random(seed).randint(0, 3)
+    choices = [record["Incorrect Answer 1"], record["Incorrect Answer 2"], record["Incorrect Answer 3"]]
+    choices.insert(gold, record["Correct Answer"])
+    return [choice.strip() for choice in choices], gold
 
 
 def take_subset(rows, subset):
@@ -226,6 +278,20 @@ def write_problems(directory, suite, names, loader_for, revisions):
                               rows=len(rows), sha256=sha(path),
                               **({"subset": spec["subset"], "rows_available": available} if spec.get("subset") else {}))
     save(directory / "manifest.json", dict(benchmarks=manifest))
+
+
+def prepare_for_schedule(root, names):
+    """Prepare the problems of every posttrain benchmark a schedule run needs, one folder
+    per suite file: <root>/<suite file stem>/problems. Run on the login node (network)."""
+    by_suite = defaultdict(list)
+    for name in dict.fromkeys(names):
+        by_suite[suite_for_benchmark(name)].append(name)
+    for path, suite_names in by_suite.items():
+        prepare(Path(root) / path.stem, path, suite_names)
+
+
+def problems_dir(root, benchmark):
+    return Path(root) / suite_for_benchmark(benchmark).stem / "problems"
 
 
 def prepare(out, suite_path=None, names=None):
@@ -272,6 +338,11 @@ def build_requests(case, suite, tokenizer):
     for name in selected_benchmarks(case, suite):
         spec = suite["benchmarks"][name]
         settings = generation_settings(case, spec)
+        thinking = spec.get("thinking", True)
+        template_kwargs = {**case.get("chat_template_kwargs", {}), "enable_thinking": thinking}
+        if not thinking and (render_prompt(tokenizer, "x", template_kwargs)
+                                     == render_prompt(tokenizer, "x", dict(template_kwargs, enable_thinking=True))):
+            raise ValueError(f"{name} runs without thinking, but the chat template ignores enable_thinking")
         rows = read_jsonl(Path(case["problems"]) / f"{name}.jsonl")
         if case.get("limit"):
             # first N per language and tier, so a smoke run covers every language and PolyMath tier
@@ -283,7 +354,7 @@ def build_requests(case, suite, tokenizer):
                     limited.append(row)
             rows = limited
         for row in rows:
-            prompt = render_prompt(tokenizer, row["prompt"], case.get("chat_template_kwargs", {}))
+            prompt = render_prompt(tokenizer, row["prompt"], template_kwargs)
             tokens = tokenizer.encode(prompt, add_special_tokens=False)
             if len(tokens) + settings["max_new_tokens"] > case["context_length"]:
                 raise ValueError(f"Prompt plus output budget exceeds the context: {row['key']}")
@@ -578,7 +649,7 @@ def extract_choice(text, n_options):
         if len(letter) == 1 and letter in valid:
             return letter
     # Phrase is case-insensitive, the letter is not: "the answer is a number" is no choice.
-    matches = re.findall(rf"(?i:answer is|answer:)\s*\(?([{valid}])\)?(?![A-Za-z])", text)
+    matches = re.findall(rf"(?i:answer is|answer:|vastaus:)\s*\(?([{valid}])\)?(?![A-Za-z])", text)
     return matches[-1] if matches else None
 
 
@@ -722,7 +793,7 @@ def report(case, include_heldout=False):
     root = Path(case["output"])
     suite = json.loads((root / "suite.json").read_text())
     rows = read_jsonl(root / "grades.jsonl")
-    out = dict(model_name=case["model_name"], model=case["model"],
+    out = dict(schema=REPORT_SCHEMA, model_name=case["model_name"], model=case["model"],
                chat_template_kwargs=case.get("chat_template_kwargs", {}),
                sampling=case.get("sampling", {}), limit=case.get("limit"), benchmarks={})
     for name in sorted({r["benchmark"] for r in rows}):
@@ -731,7 +802,8 @@ def report(case, include_heldout=False):
             continue
         budgets = [b for b in spec["budgets"] if b <= case.get("max_new_tokens", spec["max_new_tokens"])]
         mine = [r for r in rows if r["benchmark"] == name]
-        entry = dict(role=spec["role"], samples=spec["samples"], **summarize(mine, budgets, spec["infra_loss_limit"]))
+        entry = dict(role=spec["role"], samples=spec["samples"], thinking=spec.get("thinking", True),
+                     **summarize(mine, budgets, spec["infra_loss_limit"]))
         languages = sorted({r["language"] for r in mine})
         if len(languages) > 1:
             entry["languages"] = {}
@@ -790,9 +862,81 @@ def compare(path_a, path_b, budget="full"):
     return results
 
 
+# --------------------------------------------------------------------------
+# run: one model, one benchmark (what `oellm-eval schedule` calls per job row)
+# --------------------------------------------------------------------------
+
+# model_args keys a run accepts, and the case key each sets.
+RUN_MODEL_ARGS = dict(data_parallel_size="dp", tensor_parallel_size="tp",
+                      gpu_memory_utilization="gpu_memory_utilization", max_num_seqs="max_num_seqs")
+
+
+def parse_model_args(text):
+    """schedule's model args (`key=value,...`) mapped to case keys. The replicas are always
+    posttrain's own processes, so data_parallel_backend is ignored; dtype is always bfloat16."""
+    settings = dict(dp=1, tp=1)
+    for item in filter(None, (part.strip() for part in (text or "").split(","))):
+        key, _, value = item.partition("=")
+        if key == "data_parallel_backend":
+            continue
+        if key == "dtype":
+            if value != "bfloat16":
+                raise ValueError("posttrain runs in bfloat16")
+            continue
+        if key not in RUN_MODEL_ARGS:
+            raise ValueError(f"model_args key {key!r} is not supported by posttrain runs")
+        settings[RUN_MODEL_ARGS[key]] = float(value) if key == "gpu_memory_utilization" else int(value)
+    return settings
+
+
+def model_slug(model):
+    return re.sub(r"[^A-Za-z0-9._-]+", "--", str(model).strip("/"))
+
+
+def run_output_dir(output_root, model, benchmark, limit=None):
+    """Fixed per model and benchmark, so a rerun after a time limit resumes the generation."""
+    return Path(output_root) / model_slug(model) / (benchmark + (f"-limit{limit}" if limit else ""))
+
+
+def run_benchmark(model, benchmark, problems_root, output_root, model_args="", limit=None,
+                  ifbench_path=None, run_engine=None, tokenizer=None, graders=None):
+    """Generate (resuming unfinished work), grade and report one benchmark for one model."""
+    if "," in str(model):
+        raise ValueError("posttrain runs take a plain model path or Hub id, without model options")
+    suite_path = suite_for_benchmark(benchmark)
+    spec = load_suite(suite_path)["benchmarks"][benchmark]
+    output = run_output_dir(output_root, model, benchmark, limit)
+    output.mkdir(parents=True, exist_ok=True)
+    case = dict(schema=1, model=str(model), model_name=str(model),
+                problems=str(problems_dir(problems_root, benchmark)), output=str(output),
+                context_length=spec["max_new_tokens"] + PROMPT_ALLOWANCE, seed=0, think_end="</think>",
+                suite=str(suite_path), benchmarks=[benchmark],
+                include_heldout=spec["role"] == "heldout", **parse_model_args(model_args))
+    if limit:
+        case["limit"] = int(limit)
+    if ifbench_path:
+        case["ifbench_path"] = str(ifbench_path)
+    save(output / "case.json", case)
+    case = load_case(output / "case.json")  # checks the prepared problem files
+    receipt = output / "generation-complete.json"
+    if receipt.exists() and json.loads(receipt.read_text())["status"] == "complete":
+        print(f"{output}: generation already complete, grading and reporting again", flush=True)
+    else:
+        # A partial generation resumes from the samples its replicas saved (worker-*.jsonl).
+        receipt.unlink(missing_ok=True)
+        (output / "generations.jsonl").unlink(missing_ok=True)
+        generate(case, run_engine=run_engine, tokenizer=tokenizer)
+        status = json.loads(receipt.read_text())
+        if status["status"] != "complete":
+            # No report: collect would count the job as done. Rerunning resumes.
+            raise RuntimeError(f"Generation incomplete ({status['error']}); rerun to resume")
+    grade(case, graders=graders)
+    return report(case, include_heldout=case["include_heldout"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["prepare", "generate", "grade", "report", "compare"])
+    parser.add_argument("action", choices=["prepare", "generate", "grade", "report", "compare", "run"])
     parser.add_argument("--case", type=Path)
     parser.add_argument("--out", type=Path, help="prepare: run directory")
     parser.add_argument("--suite", help="prepare: suite file or name, e.g. dev-quick (default: the full suite)")
@@ -800,8 +944,21 @@ def main():
     parser.add_argument("--include-heldout", action="store_true")
     parser.add_argument("--budget", default="full", help="compare: 'full' or a budget such as 32768")
     parser.add_argument("reports", nargs="*", type=Path, help="compare: two report.json files")
+    parser.add_argument("--model", help="run: model path or Hub id")
+    parser.add_argument("--benchmark", help="run: one benchmark name from any suite file")
+    parser.add_argument("--problems-root", type=Path, help="run: folder written by prepare_for_schedule")
+    parser.add_argument("--output-root", type=Path, help="run: runs go to <root>/<model>/<benchmark>")
+    parser.add_argument("--model-args", default="", help="run: schedule's key=value model args")
+    parser.add_argument("--limit", type=int, help="run: first N problems per language and tier")
+    parser.add_argument("--ifbench-path", default=os.environ.get("IFBENCH_PATH"),
+                        help="run: IFBench checkout (default: $IFBENCH_PATH)")
     args = parser.parse_args()
-    if args.action == "prepare":
+    if args.action == "run":
+        out = run_benchmark(args.model, args.benchmark, args.problems_root, args.output_root,
+                            args.model_args, args.limit, args.ifbench_path)
+        print(json.dumps({"report": str(run_output_dir(args.output_root, args.model, args.benchmark, args.limit)),
+                          "benchmarks": list(out["benchmarks"])}))
+    elif args.action == "prepare":
         prepare(args.out, args.suite, args.benchmarks.split(",") if args.benchmarks else None)
     elif args.action == "compare":
         compare(*args.reports, budget=args.budget)

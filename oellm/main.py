@@ -587,6 +587,14 @@ def schedule_evals(
     else:
         logging.info("Skipping dataset pre-download (--skip-checks enabled)")
 
+    # posttrain benchmarks (suite "posttrain"): sampled generation through vLLM with
+    # the model's own chat template, see oellm/posttrain_eval.py.
+    posttrain_tasks = sorted(
+        df.loc[df["eval_suite"].fillna("").str.lower() == "posttrain", "task_path"].unique()
+    )
+    if posttrain_tasks and model_backend != "vllm":
+        raise ValueError("posttrain benchmarks run on vLLM: pass --model_backend vllm")
+
     if download_only:
         return None
 
@@ -611,6 +619,19 @@ def schedule_evals(
 
     slurm_logs_dir = evals_dir / "slurm_logs"
     slurm_logs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Problems are exported here, with pinned dataset revisions (needs the network);
+    # runs go to a fixed folder per model and benchmark, so a rerun resumes.
+    posttrain_problems = evals_dir / "posttrain-problems"
+    posttrain_runs = Path(os.environ["EVAL_OUTPUT_DIR"]) / "posttrain-runs"
+    if posttrain_tasks:
+        from oellm import posttrain_eval
+
+        logging.info(f"Preparing posttrain problems for {len(posttrain_tasks)} benchmark(s)")
+        posttrain_eval.prepare_for_schedule(posttrain_problems, posttrain_tasks)
+    # Jobs import posttrain_eval from this checkout when it is one (not from the venv).
+    source_root = Path(__file__).resolve().parent.parent
+    oellm_src = str(source_root) if (source_root / "pyproject.toml").is_file() else ""
     csv_path = evals_dir / "jobs.csv"
     tsv_path = evals_dir / "jobs.tsv"
 
@@ -674,6 +695,8 @@ def schedule_evals(
     hours_with_margin = min(hours_with_margin, 23)
     computed_time = f"{hours_with_margin:02d}:59:00"
     time_limit = computed_time
+    if posttrain_tasks:
+        time_limit = "23:59:00"
 
     # Apply slurm_template_var overrides (JSON object)
     if slurm_template_var:
@@ -704,8 +727,10 @@ def schedule_evals(
     if model_backend == "vllm":
         if os.environ.get("NODES", "1") != "1":
             raise ValueError("vLLM parallel evaluation currently requires NODES=1")
-        if any(job.eval_suite.lower() not in {"lm_eval", "lm-eval", "lm-eval-harness", "evalchemy"} for job in eval_jobs):
-            raise ValueError("model_backend=vllm supports only lm-eval-harness and Evalchemy")
+        if any(job.eval_suite.lower() not in {"lm_eval", "lm-eval", "lm-eval-harness", "evalchemy",
+                                               "posttrain", "judgearena"} for job in eval_jobs):
+            raise ValueError("model_backend=vllm supports only lm-eval-harness, Evalchemy, "
+                             "posttrain and JudgeArena (which runs its own vLLM)")
         required_gpus = data_parallel_size * tensor_parallel_size
         explicit_gpus = json.loads(slurm_template_var or "{}").get("GPUS_PER_NODE")
         if explicit_gpus is not None and int(explicit_gpus) != required_gpus:
@@ -795,6 +820,9 @@ def schedule_evals(
         backend_model_args=shlex.quote(backend_args),
         judgearena_args=judgearena_args,
         judgearena_data=judgearena_data,
+        posttrain_problems=str(posttrain_problems),
+        posttrain_runs=str(posttrain_runs),
+        oellm_src=oellm_src,
     )
 
     if not os.environ.get("ACCOUNT"):
@@ -1187,6 +1215,31 @@ def collect_results(
                         for r in file_rows
                         if scores.get(r["metric_name"]) is not None
                     )
+            continue
+
+        if data.get("schema") == "oellm-posttrain-report-1":
+            # One posttrain run: avg@k accuracy per benchmark (per-question scores stay
+            # in the report for paired comparisons).
+            for task_name, bench in data["benchmarks"].items():
+                if bench.get("accuracy") is None:
+                    continue
+                if not bench.get("reportable", True):
+                    logging.warning(f"{data['model_name']} | {task_name}: {'; '.join(bench['flags'])}")
+                if check:
+                    completed_jobs.add(
+                        (data["model_name"], task_name, 0, eval_version, protocol_variant, "")
+                    )
+                rows.append(
+                    {
+                        "model_name": data["model_name"],
+                        "task": task_name,
+                        "n_shot": 0,
+                        "metric_name": "accuracy",
+                        "performance": float(bench["accuracy"]),
+                        "eval_version": eval_version,
+                        "protocol_variant": protocol_variant,
+                    }
+                )
             continue
 
         file_rows_start = len(rows)

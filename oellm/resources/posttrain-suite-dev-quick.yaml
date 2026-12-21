@@ -10,11 +10,14 @@
 # (seed, question id). The same questions every run, and the same questions in every language
 # for parallel datasets (PolyMath, MMLU-ProX). The ids are in the prepared problems/*.jsonl.
 #
-# Slots not here yet (no port in posttrain_eval): GPQA, LiveCodeBench, Multi-IF, chat,
-# WMT24++, BFCL, retention (lm-eval task groups), RULER.
+# Names end in _quick: benchmark names are unique across the suite files, so collect never
+# mixes a quick result with a full one.
 #
-#   prepare:  python -m oellm.posttrain_eval prepare --suite dev-quick --out RUN_DIR
-#   case:     "suite": "dev-quick"
+# Slots not here (no port in posttrain_eval yet): LiveCodeBench, Multi-IF, WMT24++, BFCL,
+# RULER. Chat (m-ArenaHard) and retention run through their own harnesses.
+#
+#   schedule: oellm-eval schedule --task_groups posttrain-dev-quick --model_backend vllm ...
+#   direct:   python -m oellm.posttrain_eval prepare --suite dev-quick --out RUN_DIR
 
 version: 1
 
@@ -28,14 +31,14 @@ defaults:
   samples: 1
 
 benchmarks:
-  aime_2026:                     # slot 1, competition math: 10 questions
+  aime_2026_quick:               # slot 1, competition math: 10 questions
     role: dev
     source: matharena
     dataset: MathArena/aime_2026
     grader: math
     extract: last
     subset: {n: 10, seed: 0}
-  polymath_medium:               # slot 2, multilingual math: 5 per language x 6 = 30
+  polymath_medium_quick:         # slot 2, multilingual math: 5 per language x 6 = 30
     role: dev
     source: polymath
     dataset: Qwen/PolyMath
@@ -44,7 +47,7 @@ benchmarks:
     grader: math
     extract: first               # official PolyMath extraction, as in the full suite
     subset: {n: 5, seed: 0}
-  maime_2026_fi:                 # slot 2, Finnish math: 10 questions
+  maime_2026_fi_quick:           # slot 2, Finnish math: 10 questions
     role: dev
     source: maime
     dataset: LumiOpen/mAIME2026
@@ -52,7 +55,7 @@ benchmarks:
     grader: math
     extract: last
     subset: {n: 10, seed: 0}
-  mmlu_prox_lite:                # slot 5, knowledge: 10 per language x 10 = 100
+  mmlu_prox_lite_quick:          # slot 5, knowledge: 10 per language x 10 = 100
     role: dev
     source: mmlu_prox
     dataset: li-lab/MMLU-ProX-Lite
@@ -60,9 +63,32 @@ benchmarks:
     languages: [cs, de, en, es, fr, hu, it, pt, sr, uk]
     grader: multiple_choice
     subset: {n: 10, seed: 0}
-  ifbench:                       # slot 6, instruction following: 30 prompts
+  ifbench_quick:                 # slot 6, instruction following: 30 prompts
     role: dev
     source: ifbench
     dataset: allenai/IFBench_test
     grader: ifbench
     subset: {n: 30, seed: 0}
+  ifbench_nothink_quick:         # slot 6, the same 30 prompts without thinking
+    role: dev
+    source: ifbench
+    dataset: allenai/IFBench_test
+    grader: ifbench
+    subset: {n: 30, seed: 0}
+    thinking: false
+  gpqa_diamond_en_quick:         # slot 3, science: 10 questions
+    role: dev
+    source: gpqa
+    dataset: Idavidrein/gpqa
+    config: gpqa_diamond
+    language: en
+    grader: multiple_choice
+    subset: {n: 10, seed: 0}
+  gpqa_diamond_fi_quick:         # slot 3, Finnish science: 10 questions
+    role: dev
+    source: gpqa
+    dataset: LumiOpen/GPQA-FI
+    config: default
+    language: fi
+    grader: multiple_choice
+    subset: {n: 10, seed: 0}

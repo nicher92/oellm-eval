@@ -55,6 +55,8 @@ MMLU = [dict(question="Pick B", answer="B", answer_index=1, category="math", que
              **{f"option_{j}": (["x", "y", "z"] + ["N/A"] * 7)[j] for j in range(10)})]
 IFBENCH = [dict(key=5, prompt="Say moon twice.", instruction_id_list=["count:keyword"],
                 kwargs=[dict(keyword="moon", times=2, unused=None)])]
+GPQA = [{"Record ID": "rec1", "Question": " Which is a noble gas? ", "Correct Answer": "Neon",
+         "Incorrect Answer 1": "Iron", "Incorrect Answer 2": "Oxygen", "Incorrect Answer 3": "Carbon"}]
 
 
 def fake_loader(spec):
@@ -62,7 +64,8 @@ def fake_loader(spec):
         return {"matharena": MATHARENA, "mmlu_prox": MMLU, "ifbench": IFBENCH,
                 "math500": [dict(unique_id="test/algebra/1.json", problem="Solve x+1=2.", answer="1")],
                 "polymath": [dict(id=f"{split}-{config}-0", question="1+1?", answer="2")],
-                "maime": [dict(id=0, question="Laske 1+1.", solution="2")]}[spec["source"]]
+                "maime": [dict(id=0, question="Laske 1+1.", solution="2")],
+                "gpqa": GPQA}[spec["source"]]
     return load
 
 
@@ -76,6 +79,10 @@ def many_rows_loader(spec):
                          **{f"option_{j}": ("a" if j == 0 else "N/A") for j in range(10)}) for i in range(40)]
         if spec["source"] == "maime":
             return [dict(id=i, question=f"Laske {i}.", solution=str(i)) for i in range(30)]
+        if spec["source"] == "gpqa":  # the Finnish set translates the English one: shared Record IDs
+            return [{"Record ID": f"rec{i}", "Question": f"{spec['language']} q{i}", "Correct Answer": "a",
+                     "Incorrect Answer 1": "b", "Incorrect Answer 2": "c", "Incorrect Answer 3": "d"}
+                    for i in range(40)]
         return [dict(problem_idx=i, problem=f"p{i}", answer=str(i)) for i in range(30)] \
             if spec["source"] == "matharena" else \
             [dict(key=i, prompt=f"p{i}", instruction_id_list=[], kwargs=[]) for i in range(300)]
@@ -142,19 +149,25 @@ class PreparationTests(unittest.TestCase):
             manifest = json.loads((Path(tmp) / "a" / "manifest.json").read_text())["benchmarks"]
             rows = {run: {n: read_jsonl(Path(tmp) / run / f"{n}.jsonl") for n in manifest} for run in "ab"}
         self.assertEqual({n: m["rows"] for n, m in manifest.items()},
-                         dict(aime_2026=10, polymath_medium=30, maime_2026_fi=10, mmlu_prox_lite=100, ifbench=30))
-        self.assertEqual(manifest["mmlu_prox_lite"]["rows_available"], 400)
-        self.assertEqual(manifest["mmlu_prox_lite"]["subset"], dict(n=10, seed=0))
+                         dict(aime_2026_quick=10, polymath_medium_quick=30, maime_2026_fi_quick=10,
+                              mmlu_prox_lite_quick=100, ifbench_quick=30, ifbench_nothink_quick=30,
+                              gpqa_diamond_en_quick=10, gpqa_diamond_fi_quick=10))
+        self.assertEqual(manifest["mmlu_prox_lite_quick"]["rows_available"], 400)
+        self.assertEqual(manifest["mmlu_prox_lite_quick"]["subset"], dict(n=10, seed=0))
+        # the same ten GPQA questions in English and Finnish
+        self.assertEqual({r["id"] for r in rows["a"]["gpqa_diamond_en_quick"]},
+                         {r["id"] for r in rows["a"]["gpqa_diamond_fi_quick"]})
+        self.assertFalse(suite["benchmarks"]["ifbench_nothink_quick"]["thinking"])
         self.assertEqual(rows["a"], rows["b"])  # same questions on every run
         # parallel datasets: the same questions in every language
         picked = {}
-        for r in rows["a"]["mmlu_prox_lite"]:
+        for r in rows["a"]["mmlu_prox_lite_quick"]:
             picked.setdefault(r["language"], set()).add(r["meta"]["parallel_id"])
         self.assertEqual(len({frozenset(v) for v in picked.values()}), 1)
         self.assertEqual(len(picked), 10)
-        fi = rows["a"]["maime_2026_fi"][0]
+        fi = rows["a"]["maime_2026_fi_quick"][0]
         self.assertEqual(fi["language"], "fi")
-        self.assertTrue(fi["key"].startswith("maime_2026_fi/fi-"))
+        self.assertTrue(fi["key"].startswith("maime_2026_fi_quick/fi-"))
         self.assertTrue(fi["prompt"].endswith(r"muotoon $\boxed{}$."))
 
     def test_subset_depends_on_seed_and_is_validated(self):
@@ -527,3 +540,136 @@ class DataParallelTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}):
             with self.assertRaisesRegex(ValueError, "needs 4 GPUs"):
                 pe.run_vllm_workers(self.case, self.requests, Path(self.tmp.name), worker=fake_replica, context="fork")
+
+
+class SuiteRegistryTests(unittest.TestCase):
+    def test_benchmark_names_are_unique_across_suite_files(self):
+        names = [n for path in pe.suite_files() for n in pe.load_suite(path)["benchmarks"]]
+        self.assertGreaterEqual(len(pe.suite_files()), 2)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(pe.suite_for_benchmark("aime_2026").name, "posttrain-suite.yaml")
+        self.assertEqual(pe.suite_for_benchmark("aime_2026_quick").name, "posttrain-suite-dev-quick.yaml")
+        with self.assertRaises(ValueError):
+            pe.suite_for_benchmark("no_such_benchmark")
+
+    def test_policy_v1_scope_of_the_full_suite(self):
+        specs = pe.load_suite()["benchmarks"]
+        self.assertEqual(specs["polymath"]["samples"], 2)
+        self.assertEqual(specs["maime_2025"]["languages"], ["cs", "da", "de", "fi", "sk", "sv"])
+        self.assertEqual(specs["maime_2026"]["languages"], ["da", "fi"])
+        self.assertEqual([specs[n]["thinking"] for n in ("ifbench", "ifbench_nothink")], [True, False])
+        self.assertEqual({specs[n]["language"] for n in ("gpqa_diamond_en", "gpqa_diamond_fi")}, {"en", "fi"})
+
+    def test_prepare_for_schedule_writes_one_folder_per_suite(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(pe, "prepare") as prepare:
+            pe.prepare_for_schedule(tmp, ["aime_2026", "ifbench_quick", "aime_2026", "polymath"])
+        calls = {Path(c.args[0]).name: c.args[2] for c in prepare.call_args_list}
+        self.assertEqual(calls, {"posttrain-suite": ["aime_2026", "polymath"],
+                                 "posttrain-suite-dev-quick": ["ifbench_quick"]})
+        self.assertEqual(pe.problems_dir("/r", "ifbench_quick"), Path("/r/posttrain-suite-dev-quick/problems"))
+
+
+class GpqaTests(unittest.TestCase):
+    def test_prompt_and_answer_order_match_the_lighteval_task(self):
+        spec = dict(pe.load_suite()["benchmarks"]["gpqa_diamond_en"])
+        (row,) = pe.problems_from_source("gpqa_diamond_en", spec, fake_loader(spec))
+        choices, gold = pe.gpqa_choices(GPQA[0])
+        self.assertEqual(choices[gold], "Neon")
+        self.assertEqual(row["reference"], "ABCD"[gold])
+        self.assertEqual(row["id"], "rec1")
+        self.assertTrue(row["prompt"].startswith(pe.GPQA_INSTRUCTION["en"] + "\n\nWhich is a noble gas?\n\nA) "))
+        self.assertEqual(pe.gpqa_choices(GPQA[0]), (choices, gold))  # stable across runs
+
+    def test_finnish_answer_line(self):
+        self.assertEqual(pe.extract_choice("Pohdintaa...\nVastaus: C", 4), "C")
+        self.assertEqual(pe.extract_choice("Reasoning.\nAnswer: B", 4), "B")
+
+
+class ThinkingTests(unittest.TestCase):
+    def requests_for(self, tokenizer, thinking):
+        suite = {"defaults": {}, "benchmarks": {"b": dict(
+            role="dev", grader="math", samples=1, temperature=0.6, top_p=0.95, top_k=0,
+            max_new_tokens=100, thinking=thinking)}}
+        with tempfile.TemporaryDirectory() as tmp:
+            write_jsonl(Path(tmp) / "b.jsonl", [dict(key="b/1", language="en", prompt="q", reference="1")])
+            (Path(tmp) / "manifest.json").write_text(json.dumps({"benchmarks": {"b": {}}}))
+            case = dict(problems=tmp, context_length=1000, benchmarks=["b"],
+                        chat_template_kwargs={"enable_thinking": True})
+            return pe.build_requests(case, suite, tokenizer)
+
+    def test_benchmark_sets_the_mode(self):
+        on, off = self.requests_for(FakeTokenizer(), True), self.requests_for(FakeTokenizer(), False)
+        self.assertNotEqual(on[0]["prompt_sha256"], off[0]["prompt_sha256"])
+
+    def test_template_without_a_switch_is_refused(self):
+        class NoSwitch(FakeTokenizer):
+            def apply_chat_template(self, messages, tokenize, add_generation_prompt, **kwargs):
+                return f"<|user|>{messages[0]['content']}<|assistant|>"
+        self.requests_for(NoSwitch(), True)
+        with self.assertRaisesRegex(ValueError, "ignores enable_thinking"):
+            self.requests_for(NoSwitch(), False)
+
+
+class RunTests(unittest.TestCase):
+    """`run`: what one row of a schedule job executes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        suite_path = pe.suite_for_benchmark("aime_2026_quick")
+        pe.write_problems(self.root / "problems" / suite_path.stem / "problems", pe.load_suite(suite_path),
+                          ["aime_2026_quick"], fake_loader, {})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_with(self, engine, **options):
+        return pe.run_benchmark("org/model-9b", "aime_2026_quick", self.root / "problems", self.root / "runs",
+                                model_args="dtype=bfloat16,tensor_parallel_size=1,data_parallel_size=1,"
+                                           "data_parallel_backend=mp,gpu_memory_utilization=0.8",
+                                run_engine=engine, tokenizer=FakeTokenizer(), **options)
+
+    def test_generates_grades_and_reports(self):
+        def engine(case, requests, destination):
+            self.assertEqual(case["context_length"], 16384 + pe.PROMPT_ALLOWANCE)
+            self.assertEqual((case["dp"], case["tp"], case["gpu_memory_utilization"]), (1, 1, 0.8))
+            write_jsonl(Path(destination) / "worker-0.jsonl",
+                        [completion(r["key"], 0, "</think>\\boxed{2}", 100) for r in requests])
+        out = self.run_with(engine)
+        run = self.root / "runs" / "org--model-9b" / "aime_2026_quick"
+        report = json.loads((run / "report.json").read_text())
+        self.assertEqual(report["schema"], pe.REPORT_SCHEMA)
+        self.assertEqual(report["model_name"], "org/model-9b")
+        self.assertEqual(list(out["benchmarks"]), ["aime_2026_quick"])
+        self.assertTrue(out["benchmarks"]["aime_2026_quick"]["thinking"])
+
+    def test_partial_generation_writes_no_report_and_resumes(self):
+        def dies(case, requests, destination):
+            write_jsonl(Path(destination) / "worker-0.jsonl",
+                        [completion(requests[0]["key"], 0, "</think>\\boxed{2}", 100)])
+            raise RuntimeError("time limit")
+        with self.assertRaisesRegex(RuntimeError, "rerun to resume"):
+            self.run_with(dies)
+        run = self.root / "runs" / "org--model-9b" / "aime_2026_quick"
+        self.assertFalse((run / "report.json").exists())
+        seen = []
+
+        def finishes(case, requests, destination):
+            seen.extend(r["key"] for r in requests)
+            write_jsonl(Path(destination) / "worker-1.jsonl",
+                        [completion(r["key"], 0, "</think>\\boxed{4}", 100) for r in requests])
+        self.run_with(finishes)
+        self.assertEqual(len(seen), 1)  # only the unfinished request
+        self.assertTrue((run / "report.json").exists())
+        self.run_with(lambda *a: self.fail("a finished generation is not repeated"))
+
+    def test_model_args(self):
+        self.assertEqual(pe.parse_model_args(""), dict(dp=1, tp=1))
+        self.assertEqual(pe.parse_model_args("data_parallel_size=4,max_num_seqs=32"),
+                         dict(dp=4, tp=1, max_num_seqs=32))
+        for bad in ("dtype=float16", "enforce_eager=True"):
+            with self.assertRaises(ValueError):
+                pe.parse_model_args(bad)
+        with self.assertRaises(ValueError):
+            pe.run_benchmark("org/model,revision=abc", "aime_2026_quick", "/p", "/o")

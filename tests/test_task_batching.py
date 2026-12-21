@@ -74,6 +74,9 @@ TEMPLATE_FIELDS = {
     "protocol_root": "''",
     "calibrated_output_tokens": "",
     "backend_model_args": "''",
+    "posttrain_problems": "/tmp/posttrain-problems",
+    "posttrain_runs": "/tmp/posttrain-runs",
+    "oellm_src": "",
 }
 
 requires_awk = pytest.mark.skipif(shutil.which("awk") is None, reason="awk not available")

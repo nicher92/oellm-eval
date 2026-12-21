@@ -10,6 +10,12 @@
 # samples: completions per problem; the score is avg@samples (mean correctness
 # per problem, then mean over problems), never best-of.
 #
+# thinking: rendered with enable_thinking=true (the default) or false. A benchmark run in
+# both modes is two entries; the no-thinking one ends in _nothink.
+#
+# Benchmark names are unique across all posttrain-suite*.yaml files: `oellm-eval schedule`
+# finds a benchmark's suite by its name (task groups posttrain-*).
+#
 # LiveCodeBench is not here yet: it stays on the existing Evalchemy route
 # (task group `reasoning`, v0.02 extraction) until its grader is ported.
 # IFEval stays on the lm-eval route as a sanity check for the same reason.
@@ -23,6 +29,7 @@ defaults:
   top_p: 0.95
   top_k: 0
   infra_loss_limit: 0.10
+  thinking: true
 
 benchmarks:
   aime_2025:
@@ -54,6 +61,38 @@ benchmarks:
     tiers: [medium, high]
     grader: math
     extract: first        # official PolyMath extraction: first \boxed{}
+    samples: 2
+  maime_2025:             # mAIME: machine-translated AIME (Claude), parts I + II
+    role: dev
+    source: maime
+    dataset: LumiOpen/mAIME2025
+    languages: [cs, da, de, fi, sk, sv]
+    grader: math
+    extract: last
+    samples: 4
+  maime_2026:
+    role: dev
+    source: maime
+    dataset: LumiOpen/mAIME2026
+    languages: [da, fi]
+    grader: math
+    extract: last
+    samples: 4
+  gpqa_diamond_en:        # prompts and answer order as oellm's lighteval gpqa_diamond:en
+    role: dev
+    source: gpqa
+    dataset: Idavidrein/gpqa  # gated: accept the terms on the Hub, prepare needs HF_TOKEN
+    config: gpqa_diamond
+    language: en
+    grader: multiple_choice
+    samples: 4
+  gpqa_diamond_fi:        # professionally post-edited Finnish GPQA Diamond
+    role: dev
+    source: gpqa
+    dataset: LumiOpen/GPQA-FI
+    config: default
+    language: fi
+    grader: multiple_choice
     samples: 4
   mmlu_prox_lite:
     role: dev
@@ -69,6 +108,13 @@ benchmarks:
     dataset: allenai/IFBench_test
     grader: ifbench
     samples: 4
+  ifbench_nothink:
+    role: dev
+    source: ifbench
+    dataset: allenai/IFBench_test
+    grader: ifbench
+    samples: 4
+    thinking: false
 
   hmmt_feb_2026:
     role: heldout

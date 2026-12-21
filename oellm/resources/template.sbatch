@@ -431,6 +431,33 @@ do
                 EVAL_STATUS=$?
             fi
             ;;
+        posttrain)
+            # oellm.posttrain_eval: sampled generation with the model's own chat template
+            # (vLLM), grading and a report with per-question scores. The run folder is fixed
+            # per model and benchmark, so a resubmitted job resumes the generation.
+            POSTTRAIN_SLUG=$(printf '%s' "$model_path" | sed -E 's#^/+##; s#/+$$##; s#[^A-Za-z0-9._-]+#--#g')
+            EVAL_OUT_DIR="{posttrain_runs}/$$POSTTRAIN_SLUG/$task_path${{LIMIT:+-limit$LIMIT}}"
+            EVAL_OUT_PAT="report*.json"
+            (
+                if [ -n "{oellm_src}" ]; then
+                    export PYTHONPATH="{oellm_src}${{PYTHONPATH:+:$$PYTHONPATH}}"
+                    export SINGULARITYENV_PYTHONPATH="$$PYTHONPATH"
+                    BIND_PATHS="$BIND_PATHS,{oellm_src}:{oellm_src}:ro"
+                fi
+                if [ -n "$${{IFBENCH_PATH:-}}" ]; then
+                    BIND_PATHS="$BIND_PATHS,$$IFBENCH_PATH:$$IFBENCH_PATH:ro"
+                    export SINGULARITYENV_IFBENCH_PATH="$$IFBENCH_PATH"
+                fi
+                run_python -m oellm.posttrain_eval run \
+                    --model "$model_path" \
+                    --benchmark "$task_path" \
+                    --problems-root "{posttrain_problems}" \
+                    --output-root "{posttrain_runs}" \
+                    --model-args "$BACKEND_MODEL_ARGS" \
+                    ${{LIMIT:+--limit $LIMIT}}
+            )
+            EVAL_STATUS=$?
+            ;;
         judgearena)
             mkdir -p "$JUDGEARENA_DATA"
             RESULTS_SUBDIR="{evals_dir}/$(openssl rand -hex 5)"

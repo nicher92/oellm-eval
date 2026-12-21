@@ -1087,6 +1087,99 @@ task_groups:
         n_shots: [0]
         dataset: evalplus/humanevalplus
 
+  # --- Post-training evaluation (policy v1) ---------------------------------
+  # suite: posttrain runs oellm/posttrain_eval.py: sampled avg@k with the model's own chat
+  # template through vLLM (pass --model_backend vllm). Task names are benchmark names from
+  # oellm/resources/posttrain-suite*.yaml, which hold prompts, samples, budgets and graders.
+  posttrain-dev-quick:
+    description: "Post-training quick dev set: a fixed slice of every posttrain slot, 1 sample, 16k cap. Smoke test and sanity check, never selection."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: aime_2026_quick
+      - task: polymath_medium_quick
+      - task: maime_2026_fi_quick
+      - task: gpqa_diamond_en_quick
+      - task: gpqa_diamond_fi_quick
+      - task: mmlu_prox_lite_quick
+      - task: ifbench_quick
+      - task: ifbench_nothink_quick
+
+  posttrain-math:
+    description: "Policy v1 slots 1-2: AIME 2025/2026, HMMT Feb 2025 (k=16); PolyMath medium+high (k=2); mAIME 2025/2026 (k=4)."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: aime_2025
+      - task: aime_2026
+      - task: hmmt_feb_2025
+      - task: polymath
+      - task: maime_2025
+      - task: maime_2026
+
+  posttrain-science:
+    description: "Policy v1 slot 3: GPQA Diamond, English and Finnish (k=4)."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: gpqa_diamond_en
+      - task: gpqa_diamond_fi
+
+  posttrain-knowledge:
+    description: "Policy v1 slot 5: MMLU-ProX-Lite in 10 European languages."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: mmlu_prox_lite
+
+  posttrain-if:
+    description: "Policy v1 slot 6: IFBench with and without thinking (k=4)."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: ifbench
+      - task: ifbench_nothink
+
+  posttrain-heldout:
+    description: "Held-out: HMMT Feb 2026 and PolyMath top tier. Run once, for a frozen model."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: hmmt_feb_2026
+      - task: polymath_top
+
+  posttrain-sanity:
+    description: "Harness check: MATH-500 must land near a reference model's published score."
+    suite: posttrain
+    metric: accuracy
+    n_shots: [0]
+    tasks:
+      - task: math500
+
+  posttrain-chat:
+    description: "Policy v1 slot 9: m-ArenaHard v2 in its EU languages (JudgeArena). Set the judge and the incumbent baseline with --judgearena_kwargs."
+    suite: judgearena
+    n_shots: [0]
+    tasks:
+      - task: m-arena-hard-v2.0-EU
+
+  global-mmlu-lite-eu:
+    description: "Global-MMLU Lite (lm-eval global_mmlu_{lang}), its EU languages, 5-shot. Policy v1 retention."
+    suite: lm-eval-harness
+    metric: acc
+    n_shots: [5]
+    dataset: CohereLabs/Global-MMLU-Lite
+    valid_langs: [de, en, es, fr, it, pt]
+    tasks:
+      - task: "global_mmlu_{lang}"
+        subset: "{lang}"
+
 super_groups:
   judgearena:
     description: "JudgeArena base tasks."
@@ -1140,3 +1233,17 @@ super_groups:
       - task: sib200-eu
       - task: xcopa-eu
       - task: xcsqa-eu
+
+  posttrain-v1:
+    description: "Evaluation policy v1, the slots implemented so far: posttrain math, science, knowledge and IF; m-ArenaHard v2 EU; retention vs the base model. Not yet: LiveCodeBench, multilingual IF, multi-turn, WMT24++, BFCL, RULER."
+    task_groups:
+      - task: posttrain-math
+      - task: posttrain-science
+      - task: posttrain-knowledge
+      - task: posttrain-if
+      - task: posttrain-chat
+      - task: multiblimp-eu
+      - task: belebele-eu-5-shot
+      - task: global-mmlu-lite-eu
+      - task: global-piqa-eu-completions
+      - task: bpb-flores-eu

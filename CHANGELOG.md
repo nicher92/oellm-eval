@@ -25,6 +25,7 @@ it before comparing runs made with different versions.
 
 ### Added
 
+- Post-training evaluation through `schedule`: `suite: posttrain` task groups (`posttrain-dev-quick`, `posttrain-math`, `-science`, `-knowledge`, `-if`, `-heldout`, `-sanity`, `posttrain-chat`) and the super group `posttrain-v1`; each row runs `oellm.posttrain_eval run` on vLLM, resumes in a fixed run folder, and `collect` reads its report. Also `global-mmlu-lite-eu` (lm-eval `global_mmlu_{lang}`) and GPQA Diamond en/fi, mAIME 2025/2026 and IFBench without thinking in the posttrain suite.
 - `bpb-corpus` task group: bits-per-byte on WikiText-2 for comparing small models.
 - `bpb-flores-eu` task group: bits-per-byte on FLORES-200 devtest in the 36 OpenEuroLLM target languages.
 - `bpb-mc-en` task group: gold-answer bits-per-byte on seven English multiple-choice tasks.

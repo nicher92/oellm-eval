@@ -99,3 +99,4 @@ dellgb:  # DGX Spark nodes (GB10, aarch64); run with --venv_path, no container i
   NODES: "1"
   # No python3.12-dev on the nodes: Triton compiles its CUDA helper against uv's Python headers.
   C_INCLUDE_PATH: "/home/niclas/.local/share/uv/python/cpython-3.12.16-linux-aarch64-gnu/include/python3.12"
+  IFBENCH_PATH: "/home/niclas/IFBench"  # IFBench checkout with its NLTK data, for posttrain grading
